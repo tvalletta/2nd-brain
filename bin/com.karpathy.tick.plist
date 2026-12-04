@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Legacy periodic tick plist (superseded by `karpathy daemon install`).
+     If you still use this standalone plist, replace `/path/to/2nd-brain` with your clone path. -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
@@ -7,13 +9,13 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/valletta/dev/2nd-brain/bin/karpathy-with-env.sh</string>
+        <string>/path/to/2nd-brain/bin/karpathy-with-env.sh</string>
         <string>intel</string>
         <string>tick</string>
     </array>
 
     <key>WorkingDirectory</key>
-    <string>/Users/valletta/dev/2nd-brain</string>
+    <string>/path/to/2nd-brain</string>
 
     <!-- Fire every 5 minutes — required by hybrid-search §24.3 so the
          FTS5 sync stays within the 5-minute lag the spec promises and so
@@ -26,10 +28,10 @@
     <true/>
 
     <key>StandardOutPath</key>
-    <string>/Users/valletta/dev/2nd-brain/.karpathy/logs/launchd.out.log</string>
+    <string>/path/to/2nd-brain/.karpathy/logs/launchd.out.log</string>
 
     <key>StandardErrorPath</key>
-    <string>/Users/valletta/dev/2nd-brain/.karpathy/logs/launchd.err.log</string>
+    <string>/path/to/2nd-brain/.karpathy/logs/launchd.err.log</string>
 
     <!-- Limit how often it restarts if it crashes — protect from runaway loops -->
     <key>ThrottleInterval</key>

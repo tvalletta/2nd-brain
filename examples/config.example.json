@@ -1,0 +1,84 @@
+{
+  "defaults": {
+    "vaultPath": "/path/to/your/obsidian-vault",
+    "hotCachePath": "Curated/hotcache.md",
+    "layout": {
+      "aiConversations": "AI Conversations",
+      "aiSummaries": "AI Conversations/_summaries",
+      "aiLegacy": "AI Conversations/_legacy",
+      "wiki": "Curated/wiki",
+      "sources": "Curated/sources",
+      "review": "Curated/review",
+      "system": "Curated/_system",
+      "digests": "Curated/wiki/digests"
+    },
+    "llm": {
+      "provider": "bedrock",
+      "region": "us-west-2",
+      "model": "us.anthropic.claude-sonnet-4-6",
+      "maxTokens": 4096,
+      "models": {
+        "fast": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "medium": "us.anthropic.claude-sonnet-4-6",
+        "heavy": "us.anthropic.claude-opus-4-6-v1"
+      }
+    },
+    "embeddings": {
+      "provider": "ollama",
+      "model": "nomic-embed-text",
+      "baseUrl": "http://localhost:11434",
+      "dimensions": 768,
+      "timeoutMs": 5000,
+      "maxChunkChars": 2048
+    },
+    "search": {
+      "semanticFallbackEnabled": true
+    },
+    "ingest": {
+      "watchEnabled": true,
+      "watchPaths": [
+        "raw",
+        "AI Conversations"
+      ]
+    },
+    "maintenance": {
+      "autoBacklinks": true,
+      "autoIndexes": true,
+      "reviewEnabled": false
+    },
+    "intelligence": {
+      "digest": {
+        "enabled": true,
+        "windowDays": 7
+      },
+      "decay": {
+        "enabled": true
+      },
+      "refresh": {
+        "enabled": true,
+        "threshold": 3
+      },
+      "budget": {
+        "enabled": true,
+        "llmCallsPerDay": {
+          "fast": 200,
+          "medium": 50,
+          "heavy": 10
+        }
+      },
+      "research": {
+        "enabled": true,
+        "autoDrainEnabled": false,
+        "search": {
+          "provider": "noop"
+        }
+      }
+    },
+    "daemon": {
+      "host": "127.0.0.1",
+      "port": 8765,
+      "heapMb": 512
+    }
+  },
+  "projects": {}
+}
