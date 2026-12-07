@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { parseNote, serializeNote } from '../../vault/frontmatter.js';
+import {
+  Confidence as ConfidenceSchema,
+  NoteStatus as NoteStatusSchema,
+  ReviewState as ReviewStateSchema,
+  parseNote,
+  serializeNote,
+} from '../../vault/frontmatter.js';
 import { extractProtectedRegions, OPEN_TAG, CLOSE_TAG } from '../../vault/protected-regions.js';
 import { nowISO } from '../../shared/date-utils.js';
 import type { MCPContext } from '../context.js';
@@ -7,10 +13,12 @@ import type { MCPContext } from '../context.js';
 const InputSchema = z.object({
   path: z.string().describe('Vault-relative path to the note to update'),
   content: z.string().optional().describe('New body content (replaces body outside protected regions)'),
-  frontmatter_updates: z
-    .record(z.unknown())
-    .optional()
-    .describe('Partial frontmatter fields to merge (e.g. { status: "archived" })'),
+  frontmatter_updates: z.object({
+    status: NoteStatusSchema.optional(),
+    confidence: ConfidenceSchema.optional(),
+    review_state: ReviewStateSchema.optional(),
+    superseded_by: z.array(z.string()).optional(),
+  }).passthrough().optional().describe('Partial frontmatter fields to merge (e.g. { status: "archived" })'),
   append: z
     .boolean()
     .default(false)
@@ -44,13 +52,12 @@ export async function handle(args: Record<string, unknown>, ctx: MCPContext) {
 
   // Merge frontmatter updates
   const updatedData = { ...data };
+  const fieldsChanged: string[] = [];
   if (input.frontmatter_updates) {
-    // Never allow overwriting core identity fields via this tool
-    const forbidden = new Set(['id', 'created_at']);
     for (const [key, value] of Object.entries(input.frontmatter_updates)) {
-      if (!forbidden.has(key)) {
-        updatedData[key] = value;
-      }
+      if (value === undefined || key === 'id' || key === 'created_at') continue;
+      updatedData[key] = value;
+      fieldsChanged.push(key);
     }
   }
   updatedData.updated_at = nowISO();
@@ -113,7 +120,7 @@ export async function handle(args: Record<string, unknown>, ctx: MCPContext) {
       text: JSON.stringify({
         path: input.path,
         message: 'Note updated.',
-        fields_changed: input.frontmatter_updates ? Object.keys(input.frontmatter_updates) : [],
+        fields_changed: fieldsChanged,
         body_changed: input.content !== undefined,
       }, null, 2),
     }],

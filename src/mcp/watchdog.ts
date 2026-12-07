@@ -14,7 +14,7 @@ export function startWatchdog(opts: {
   now?: () => number;
 }): WatchdogHandle {
   const log = opts.log ?? createLogger('watchdog');
-  const now = opts.now ?? Date.now;
+  const now = opts.now ?? (() => Number(process.hrtime.bigint() / 1_000_000n));
   const factory = opts.workerFactory ?? ((p, o) => new Worker(p, o));
   const sab = new SharedArrayBuffer(8);
   const hb = new BigInt64Array(sab);

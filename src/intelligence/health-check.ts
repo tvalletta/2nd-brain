@@ -18,6 +18,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
+import { z } from 'zod';
 import type { KarpathyConfig } from '../config/schema.js';
 import { GLOBAL_CONFIG_PATH } from '../config/defaults.js';
 import { readResearchQueue } from '../maintenance/research-queue.js';
@@ -103,83 +104,59 @@ function checkConfig(config: KarpathyConfig | null): CheckResult {
   return { id: 'config', level: 'ok', message: `config OK, vault: ${config.vaultPath}` };
 }
 
-interface ClaudeSettings {
+interface ClientSettings {
   hooks?: Record<string, Array<{ hooks?: Array<{ command?: string; type?: string }> }>>;
-  mcpServers?: Record<string, { command?: string; args?: string[] }>;
+  mcpServers?: Record<string, unknown>;
+  projects?: Record<string, ClientSettings>;
 }
 
-/**
- * Claude Code reads hooks + MCP server configuration from two possible files:
- *   - `~/.claude/settings.json` (user-level — the canonical install target for hooks)
- *   - `~/.claude.json`          (project state file; sometimes also has hooks
- *                                 nested under `projects[absPath]`)
- *
- * We merge both, with settings.json taking precedence (it's the source of truth
- * users edit directly).
- */
-function loadClaudeJson(projectRoot: string): { settings: ClaudeSettings; sources: string[] } {
-  const sources: string[] = [];
-  const merged: ClaudeSettings = { hooks: {}, mcpServers: {} };
-
-  const userSettings = join(homedir(), '.claude/settings.json');
-  if (existsSync(userSettings)) {
-    try {
-      const j = JSON.parse(readFileSync(userSettings, 'utf-8')) as ClaudeSettings;
-      Object.assign(merged.hooks!, j.hooks ?? {});
-      Object.assign(merged.mcpServers!, j.mcpServers ?? {});
-      sources.push(userSettings);
-    } catch {
-      /* tolerate */
-    }
-  }
-
-  const stateFile = join(homedir(), '.claude.json');
-  if (existsSync(stateFile)) {
-    try {
-      const raw = JSON.parse(readFileSync(stateFile, 'utf-8')) as ClaudeSettings & {
-        projects?: Record<string, ClaudeSettings>;
-      };
-      // Top-level hooks/mcpServers (legacy layout — fill if not already present).
-      for (const [event, val] of Object.entries(raw.hooks ?? {})) {
-        if (!merged.hooks![event]) merged.hooks![event] = val;
-      }
-      for (const [name, val] of Object.entries(raw.mcpServers ?? {})) {
-        if (!merged.mcpServers![name]) merged.mcpServers![name] = val;
-      }
-      // Project-scoped overrides (newer layout).
-      const proj = raw.projects?.[projectRoot];
-      if (proj) {
-        for (const [event, val] of Object.entries(proj.hooks ?? {})) {
-          if (!merged.hooks![event]) merged.hooks![event] = val;
-        }
-        for (const [name, val] of Object.entries(proj.mcpServers ?? {})) {
-          if (!merged.mcpServers![name]) merged.mcpServers![name] = val;
-        }
-      }
-      sources.push(stateFile);
-    } catch {
-      /* tolerate */
-    }
-  }
-
-  return { settings: merged, sources };
+interface ClientConfigFile {
+  path: string;
+  settings: ClientSettings;
 }
 
-function checkClaudeHooks(projectRoot: string): CheckResult {
-  const { settings, sources } = loadClaudeJson(projectRoot);
-  if (sources.length === 0) {
+function readClientSettings(path: string): ClientSettings | undefined {
+  try {
+    return JSON.parse(readFileSync(path, 'utf-8')) as ClientSettings;
+  } catch {
+    return undefined;
+  }
+}
+
+function loadClaudeJson(projectRoot: string): ClientConfigFile[] {
+  const home = homedir();
+  const settingsPath = join(home, '.claude', 'settings.json');
+  const statePath = join(home, '.claude.json');
+  const user = readClientSettings(settingsPath);
+  const state = readClientSettings(statePath);
+  const project = state?.projects?.[projectRoot];
+  const configs: ClientConfigFile[] = [];
+  if (user) configs.push({ path: settingsPath, settings: user });
+  if (state) configs.push({ path: statePath, settings: state });
+  if (project) configs.push({ path: statePath, settings: project });
+  return configs;
+}
+
+function checkClaudeHooks(projectRoot: string, configs: readonly ClientConfigFile[]): CheckResult {
+  if (configs.length === 0) {
     return {
       id: 'claude-hooks',
       level: 'critical',
       message: `Neither ~/.claude/settings.json nor ~/.claude.json could be read`,
     };
   }
+  const hooks: NonNullable<ClientSettings['hooks']> = {};
+  for (const { settings } of configs) {
+    for (const [event, entries] of Object.entries(settings.hooks ?? {})) {
+      hooks[event] ??= entries;
+    }
+  }
   const expected = join(projectRoot, 'dist/bin/karpathy.js');
   const required = ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'PostCompact', 'Stop'];
   const installed: string[] = [];
   const wrongPath: string[] = [];
   for (const event of required) {
-    const entries = settings.hooks?.[event] ?? [];
+    const entries = hooks[event] ?? [];
     let found = false;
     for (const entry of entries) {
       for (const h of entry.hooks ?? []) {
@@ -196,7 +173,7 @@ function checkClaudeHooks(projectRoot: string): CheckResult {
       id: 'claude-hooks',
       level: 'critical',
       message: 'No Claude Code hooks point at this project',
-      detail: { sources, required },
+      detail: { sources: [...new Set(configs.map(({ path }) => path))], required },
     };
   }
   if (wrongPath.length > 0) {
@@ -223,39 +200,68 @@ function checkClaudeHooks(projectRoot: string): CheckResult {
   };
 }
 
-function checkClaudeMcp(projectRoot: string): CheckResult {
-  const { settings } = loadClaudeJson(projectRoot);
-  const expected = join(projectRoot, 'dist/mcp/server.js');
-  const mcp = settings.mcpServers ?? {};
-  // Accept either `karpathy` or legacy `carpathi` as the server name.
-  const entry = mcp.karpathy ?? mcp.carpathi;
-  if (!entry) {
-    return {
-      id: 'claude-mcp',
-      level: 'warn',
-      message: 'MCP server not registered in ~/.claude.json (Claude sessions cannot query the vault directly)',
-    };
+const McpEntrySchema = z.object({
+  type: z.string().optional(),
+  url: z.string().optional(),
+  command: z.string().optional(),
+  args: z.array(z.string()).optional(),
+});
+
+function checkClaudeMcp(projectRoot: string, configs: readonly ClientConfigFile[]): CheckResult {
+  const ompPath = join(homedir(), '.omp', 'agent', 'mcp.json');
+  const omp = readClientSettings(ompPath);
+  const expected = join(projectRoot, 'dist', 'mcp', 'server.js');
+  let registered = false;
+  for (const { path, settings } of omp ? [...configs, { path: ompPath, settings: omp }] : configs) {
+    for (const name of ['karpathy', 'carpathi']) {
+      const raw = settings.mcpServers?.[name];
+      if (raw === undefined) continue;
+      registered = true;
+      const entry = McpEntrySchema.safeParse(raw);
+      if (!entry.success) continue;
+      const { type, url, command, args } = entry.data;
+      if (url) {
+        let endpoint: URL | undefined;
+        try { endpoint = new URL(url); } catch { /* invalid URL */ }
+        if (endpoint && (endpoint.protocol === 'http:' || endpoint.protocol === 'https:')
+          && (type === 'http' || endpoint.pathname.includes('/mcp'))) {
+          return { id: 'claude-mcp', level: 'ok', message: 'MCP server registered with an HTTP endpoint', detail: { path } };
+        }
+      }
+      if (command === expected || (command?.trim() && args?.includes(expected))) {
+        return { id: 'claude-mcp', level: 'ok', message: 'MCP server registered with current binary path', detail: { path } };
+      }
+    }
   }
-  const cmd = `${entry.command ?? ''} ${(entry.args ?? []).join(' ')}`;
-  if (!cmd.includes(expected)) {
-    return {
-      id: 'claude-mcp',
-      level: 'warn',
-      message: 'MCP server registered but pointing at a different path (likely stale)',
-      detail: { configured: cmd, expected },
+  return registered
+    ? {
+      id: 'claude-mcp', level: 'warn',
+      message: 'MCP server registered but not pointing at an HTTP endpoint or the current binary',
+      detail: { expected },
+    }
+    : {
+      id: 'claude-mcp', level: 'warn',
+      message: 'MCP server not registered in ~/.claude.json, ~/.claude/settings.json, or ~/.omp/agent/mcp.json',
     };
-  }
-  return { id: 'claude-mcp', level: 'ok', message: 'MCP server registered with current binary path' };
 }
 
 function checkLaunchd(): CheckResult {
-  const path = join(homedir(), 'Library/LaunchAgents/com.karpathy.tick.plist');
+  const launchAgents = join(homedir(), 'Library', 'LaunchAgents');
+  const daemonPath = join(launchAgents, 'com.karpathy.daemon.plist');
+  if (existsSync(daemonPath)) {
+    return {
+      id: 'launchd', level: 'ok',
+      message: 'Daemon plist installed (com.karpathy.daemon.plist)',
+      detail: { path: daemonPath },
+    };
+  }
+  const path = join(launchAgents, 'com.karpathy.tick.plist');
   if (!existsSync(path)) {
     return {
       id: 'launchd',
       level: 'warn',
       message: 'No launchd plist installed — scheduled jobs (digest, decay, rot, propose) will not fire automatically',
-      detail: { expectedPath: path },
+      detail: { expectedPath: daemonPath },
     };
   }
   return { id: 'launchd', level: 'ok', message: 'launchd plist installed', detail: { path } };
@@ -514,8 +520,9 @@ export async function runHealthCheck(opts: RunHealthCheckOptions): Promise<Healt
 
   checks.push(checkBuild(opts.projectRoot));
   checks.push(checkConfig(opts.config));
-  checks.push(checkClaudeHooks(opts.projectRoot));
-  checks.push(checkClaudeMcp(opts.projectRoot));
+  const claudeConfigs = loadClaudeJson(opts.projectRoot);
+  checks.push(checkClaudeHooks(opts.projectRoot, claudeConfigs));
+  checks.push(checkClaudeMcp(opts.projectRoot, claudeConfigs));
   checks.push(checkLaunchd());
   checks.push(checkBedrockCreds(opts.config));
 

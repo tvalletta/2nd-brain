@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { McpHttpClient } from "./mcp-http.ts";
 import { LocalRecordIndex } from "./local-index.ts";
 import type {
@@ -97,6 +98,11 @@ function extractPathFromResponse(raw: unknown): string | undefined {
   return undefined;
 }
 
+function isVaultMarkdownPath(path: string): boolean {
+  return posix.extname(path) === ".md" && !posix.isAbsolute(path)
+    && !path.includes("\\") && !posix.normalize(path).startsWith("../");
+}
+
 function normalizeSearchResults(raw: unknown): MemoryHit[] {
   if (!raw) return [];
   const items = Array.isArray(raw)
@@ -137,11 +143,13 @@ function normalizeSearchResults(raw: unknown): MemoryHit[] {
               ? rec.updated_at
               : undefined,
       status:
-        typeof rec.decision_status === "string"
-          ? rec.decision_status
-          : typeof rec.status === "string"
-            ? rec.status
-            : undefined,
+        rec.status === "archived"
+          ? rec.status
+          : typeof rec.decision_status === "string"
+            ? rec.decision_status
+            : typeof rec.status === "string"
+              ? rec.status
+              : undefined,
     });
   }
   return hits;
@@ -224,33 +232,39 @@ export class CarpathyStore implements MemoryStore {
     };
   }
 
-  async supersede(oldIdOrPath: string, replacement: MemoryRecordInput): Promise<MemoryRecordResult> {
+  async supersede(oldPath: string, replacement: MemoryRecordInput): Promise<MemoryRecordResult> {
+    if (!isVaultMarkdownPath(oldPath)) {
+      throw new Error(`Expected a vault-relative .md path to supersede, got ${JSON.stringify(oldPath)}`);
+    }
+
     const created = await this.record({
       ...replacement,
-      supersedes: oldIdOrPath,
+      supersedes: oldPath,
       status: replacement.status ?? "accepted",
     });
 
-    try {
-      await this.client.callTool("update_note", {
-        path: oldIdOrPath,
-        append: true,
-        content: `\n\n> **Superseded** (${new Date().toISOString()}) by: ${created.path ?? created.title}\n`,
-        frontmatter_updates: {
-          status: "superseded",
-          decision_status: "superseded",
-          superseded_by: created.path ?? created.title,
-        },
-      });
-    } catch {
-      // Do not fail the new record if the old path was a title or read-only note;
-      // the new record still carries the explicit supersedes link.
+    const replacementPath = created.path;
+    if (!replacementPath || !isVaultMarkdownPath(replacementPath)) {
+      throw new Error("Carpathy did not return the replacement note's vault-relative .md path");
     }
-    this.localIndex.markSuperseded(oldIdOrPath, created.path ?? created.id);
+
+    const archivedAt = new Date().toISOString();
+    await this.client.callTool("update_note", {
+      path: oldPath,
+      append: true,
+      content: `\n\n> **Superseded** (${archivedAt}) by: ${replacementPath}\n`,
+      frontmatter_updates: {
+        status: "archived",
+        archived_at: archivedAt,
+        archived_reason: "superseded",
+        superseded_by: [replacementPath],
+      },
+    });
+    this.localIndex.markSuperseded(oldPath, replacementPath);
 
     return {
       ...created,
-      superseded: oldIdOrPath,
+      superseded: oldPath,
     };
   }
 
@@ -341,7 +355,7 @@ export class CarpathyStore implements MemoryStore {
     });
     const decisions = mergeUniqueHits(
       localDecisions,
-      normalizeSearchResults(decisionsRaw).filter((d) => d.status !== "superseded"),
+      normalizeSearchResults(decisionsRaw).filter((d) => d.status !== "superseded" && d.status !== "archived"),
       6,
     );
 

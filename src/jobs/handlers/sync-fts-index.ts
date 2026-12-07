@@ -42,11 +42,8 @@ export const syncFtsIndexHandler: JobHandler = {
         return;
       }
       if (payload.file) {
-        // Single-file watcher event — upsert just this doc, then stamp
-        // fts_meta with its mtime so the next full sync sees it as known.
-        // We pass [dirname(file)] to syncFTS; sync() is mtime-aware so it
-        // only re-reads the changed/new entry under that dir on the first
-        // call after the change.
+        // A watcher event reconciles the parent folder; unchanged siblings
+        // need only an mtime check, and other folders stay untouched.
         const { dirname, resolve, relative } = await import('node:path');
         const { stat } = await import('node:fs/promises');
         const targetAbs = resolve(ctx.config.vaultPath, payload.file);

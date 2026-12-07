@@ -6,10 +6,17 @@ export function shouldTrip(lastBeatMs: number, nowMs: number, timeoutMs: number)
   return nowMs - lastBeatMs > timeoutMs;
 }
 
+export function isSleepGap(prevTickMs: number, nowMs: number, checkIntervalMs: number, timeoutMs: number): boolean {
+  return nowMs - prevTickMs > Math.max(checkIntervalMs * 5, Math.floor(timeoutMs / 2));
+}
+
 // Worker entry — runs ONLY when this module is loaded as a Worker with workerData.
 const wd = workerData as { sab: SharedArrayBuffer; timeoutMs: number; checkIntervalMs: number } | null;
 if (wd && wd.sab) {
   const hb = new BigInt64Array(wd.sab);
+  const now = () => Number(process.hrtime.bigint() / 1_000_000n);
+  let prevTickMs = now();
+  let lastSleepGapMs = -Infinity;
   // Deliberately NOT `.unref()`'d, unlike every other timer in this
   // codebase (e.g. daemon.ts's own tick/idle-sweep intervals, which are
   // unref'd because the HTTP server's listening socket is what's supposed
@@ -25,8 +32,15 @@ if (wd && wd.sab) {
   // `WatchdogHandle.stop()`, not by letting the loop drain, so keeping
   // this ref'd doesn't block clean shutdown.
   setInterval(() => {
-    const last = Number(Atomics.load(hb, 0));
-    const nowMs = Date.now();
+    const nowMs = now();
+    const slept = isSleepGap(prevTickMs, nowMs, wd.checkIntervalMs, wd.timeoutMs);
+    prevTickMs = nowMs;
+    if (slept) {
+      // Give the main loop a full timeout to recover without overwriting its heartbeat.
+      lastSleepGapMs = nowMs;
+      return;
+    }
+    const last = Math.max(Number(Atomics.load(hb, 0)), lastSleepGapMs);
     if (shouldTrip(last, nowMs, wd.timeoutMs)) {
       writeSync(2, `[watchdog] main loop unresponsive for ${nowMs - last}ms — SIGKILL pid ${process.pid}\n`);
       try { process.kill(process.pid, 'SIGKILL'); } catch { /* already dying */ }

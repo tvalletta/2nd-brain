@@ -2,9 +2,8 @@
 //
 // Lives in the same SQLite database as the embedding store
 // (`.karpathy/state/embeddings.sqlite`). Two tables:
-//   - `notes_fts`  contentless FTS5 virtual table (no stored body — index only)
-//   - `fts_meta`   companion table with file_mtime + indexed_at, used by the
-//                  scheduled `sync()` to detect adds/changes/deletes via stat.
+//   - `notes_fts`  FTS5 virtual table
+//   - `fts_meta`   file mtime for incremental sync and frontmatter for search filters
 //
 // Coverage: every markdown file under the configured vault directories,
 // regardless of whether the embedding pipeline has touched it. Per the spec,
@@ -17,7 +16,7 @@
 // chokidar watcher use `upsert` / `delete` directly.
 
 import { stat, readdir, readFile } from 'node:fs/promises';
-import { extname, join, relative, resolve } from 'node:path';
+import { extname, join, relative, resolve, sep } from 'node:path';
 import type Database from 'better-sqlite3';
 import { parseNote } from '../vault/frontmatter.js';
 import { createLogger } from '../shared/logger.js';
@@ -39,26 +38,31 @@ export interface SyncStats {
   unchanged: number;
 }
 
+export interface FTSNoteMeta {
+  project_slug?: string;
+  note_type?: string;
+}
+
+type FTSMeta = FTSNoteMeta & { mtime: number };
+
+export function toFtsNoteMeta(data: Record<string, unknown>): FTSNoteMeta {
+  return {
+    project_slug: typeof data.project_slug === 'string' ? data.project_slug : undefined,
+    note_type: typeof data.type === 'string' ? data.type : undefined,
+  };
+}
+
 export interface FTSIndex {
-  /**
-   * Upsert a single doc. Updates both `notes_fts` and `fts_meta` so the
-   * scheduled sync sees this doc as already-indexed (mtime in the future
-   * relative to disk → "unchanged"). `fileMtimeMs` defaults to `Date.now()`
-   * which is correct for ingest-pipeline writes.
-   */
-  upsert(docId: string, title: string, body: string, fileMtimeMs?: number): void;
+  /** Upsert raw Markdown, or an already parsed body with its metadata. */
+  upsert(docId: string, title: string, raw: string, fileMtimeMs?: number, meta?: FTSNoteMeta): void;
   delete(docId: string): void;
   query(text: string, limit: number): { hits: FTSHit[]; matchMode: 'and' | 'or' };
   /** Scan vault dirs and reconcile fts_meta + notes_fts with the filesystem. */
   sync(vaultDirs: string[]): Promise<SyncStats>;
   /** Total docs currently indexed. */
   count(): number;
-  /**
-   * Return the indexed mtimes for many docIds in a single SQLite roundtrip.
-   * Missing rows are absent from the returned map. Used by HybridStore to
-   * compute a recency score for keyword-only hits that have no companion
-   * embedding row, without an N+1 query per result.
-   */
+  /** Batch lookup; doc IDs without an indexed row are omitted. */
+  getMetaByDocIds(docIds: string[]): Map<string, FTSMeta>;
   getMtimesISO(docIds: string[]): Map<string, string>;
   /** Used by tests + maintenance to drop everything. */
   clear(): void;
@@ -94,12 +98,28 @@ export function openFTSIndex(db: Database.Database, opts: FTSIndexOptions): FTSI
       body
     );
     CREATE TABLE IF NOT EXISTS fts_meta (
-      doc_id      TEXT PRIMARY KEY,
-      file_mtime  INTEGER NOT NULL,
-      indexed_at  TEXT    NOT NULL
+      doc_id       TEXT PRIMARY KEY,
+      file_mtime   INTEGER NOT NULL,
+      indexed_at   TEXT    NOT NULL,
+      project_slug TEXT,
+      note_type    TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_fts_meta_doc ON fts_meta(doc_id);
   `);
+
+  const metaColumns = db.prepare<[], { name: string }>('PRAGMA table_info(fts_meta)');
+  const missingMetaColumns = () => {
+    const columns = metaColumns.all().map(({ name }) => name);
+    return ['project_slug', 'note_type'].filter((column) => !columns.includes(column));
+  };
+  if (missingMetaColumns().length > 0) {
+    db.transaction(() => {
+      const missing = missingMetaColumns();
+      for (const column of missing) db.exec(`ALTER TABLE fts_meta ADD COLUMN ${column} TEXT;`);
+      // Re-read legacy frontmatter at the next sync without invalidating the mtime or FTS text.
+      if (missing.length > 0) db.exec("UPDATE fts_meta SET indexed_at = '';");
+    }).immediate();
+  }
 
   // To "update" an FTS5 row we DELETE the existing rowid (if any) and INSERT
   // fresh. doc_id is the stable identity — rowid is internal to FTS5.
@@ -113,14 +133,19 @@ export function openFTSIndex(db: Database.Database, opts: FTSIndexOptions): FTSI
     `INSERT INTO notes_fts (doc_id, title, body) VALUES (?, ?, ?)`,
   );
   const upsertMetaStmt = db.prepare(
-    `INSERT INTO fts_meta (doc_id, file_mtime, indexed_at)
-     VALUES (?, ?, ?)
+    `INSERT INTO fts_meta (doc_id, file_mtime, indexed_at, project_slug, note_type)
+     VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(doc_id) DO UPDATE SET
        file_mtime = excluded.file_mtime,
-       indexed_at = excluded.indexed_at`,
+       indexed_at = excluded.indexed_at,
+       project_slug = excluded.project_slug,
+       note_type = excluded.note_type`,
   );
   const deleteMetaStmt = db.prepare(`DELETE FROM fts_meta WHERE doc_id = ?`);
-  const selectAllMetaStmt = db.prepare(`SELECT doc_id, file_mtime FROM fts_meta`);
+  type IndexedRow = { doc_id: string; file_mtime: number; metadata_pending: number };
+  const selectAllMetaStmt = db.prepare<[], IndexedRow>(
+    "SELECT doc_id, file_mtime, indexed_at = '' AS metadata_pending FROM fts_meta",
+  );
   const countStmt = db.prepare(`SELECT COUNT(*) AS n FROM fts_meta`);
 
   function deleteByDocId(docId: string): void {
@@ -129,15 +154,19 @@ export function openFTSIndex(db: Database.Database, opts: FTSIndexOptions): FTSI
     deleteFtsByRowidStmt.run(row.rowid);
   }
 
-  function upsertImpl(
-    docId: string,
-    title: string,
-    body: string,
-    fileMtimeMs: number = Date.now(),
-  ): void {
+  function upsertFts(docId: string, title: string, body: string): void {
     deleteByDocId(docId);
     insertFtsStmt.run(docId, title, body);
-    upsertMetaStmt.run(docId, Math.floor(fileMtimeMs), new Date().toISOString());
+  }
+
+  function upsertMeta(docId: string, mtime: number, meta: FTSNoteMeta): void {
+    upsertMetaStmt.run(
+      docId,
+      Math.floor(mtime),
+      new Date().toISOString(),
+      meta.project_slug ?? null,
+      meta.note_type ?? null,
+    );
   }
 
   function deleteImpl(docId: string): void {
@@ -216,8 +245,31 @@ export function openFTSIndex(db: Database.Database, opts: FTSIndexOptions): FTSI
     return { hits: [], matchMode: 'and' };
   }
 
+  function getMetaByDocIds(docIds: string[]): Map<string, FTSMeta> {
+    const out = new Map<string, FTSMeta>();
+    if (docIds.length === 0) return out;
+    const placeholders = docIds.map(() => '?').join(',');
+    const stmt = db.prepare<string[], {
+      doc_id: string;
+      file_mtime: number;
+      project_slug: string | null;
+      note_type: string | null;
+    }>(`SELECT doc_id, file_mtime, project_slug, note_type FROM fts_meta WHERE doc_id IN (${placeholders})`);
+    for (const row of stmt.iterate(...docIds)) {
+      const meta: FTSMeta = { mtime: row.file_mtime };
+      if (row.project_slug !== null) meta.project_slug = row.project_slug;
+      if (row.note_type !== null) meta.note_type = row.note_type;
+      out.set(row.doc_id, meta);
+    }
+    return out;
+  }
+
   return {
-    upsert: upsertImpl,
+    upsert: db.transaction<FTSIndex['upsert']>((docId, title, raw, fileMtimeMs = Date.now(), meta) => {
+      const parsed = meta === undefined ? parseNote(raw) : undefined;
+      upsertFts(docId, title, parsed?.body ?? raw);
+      upsertMeta(docId, fileMtimeMs, meta ?? toFtsNoteMeta(parsed?.data ?? {}));
+    }),
     delete: deleteImpl,
 
     query(text: string, limit: number): { hits: FTSHit[]; matchMode: 'and' | 'or' } {
@@ -226,17 +278,16 @@ export function openFTSIndex(db: Database.Database, opts: FTSIndexOptions): FTSI
 
     async sync(vaultDirs: string[]): Promise<SyncStats> {
       const onDisk = new Map<string, number>();
-      for (const dir of vaultDirs) {
-        const absDir = resolve(opts.vaultRoot, dir);
-        for await (const entry of walkMarkdown(absDir)) {
+      const scanDirs = [...new Set(vaultDirs.map((dir) => relative(opts.vaultRoot, resolve(opts.vaultRoot, dir))))];
+      const vaultWide = scanDirs.includes('');
+      for (const dir of vaultWide ? [''] : scanDirs) {
+        for await (const entry of walkMarkdown(resolve(opts.vaultRoot, dir))) {
           onDisk.set(entry.rel, entry.mtime);
         }
       }
 
-      const indexed = new Map<string, number>();
-      for (const row of selectAllMetaStmt.all() as Array<{ doc_id: string; file_mtime: number }>) {
-        indexed.set(row.doc_id, row.file_mtime);
-      }
+      const indexed = new Map<string, IndexedRow>();
+      for (const row of selectAllMetaStmt.iterate()) indexed.set(row.doc_id, row);
 
       // Fix D (resource-boundedness): identify changed/new vs. deleted docs
       // up front (paths + mtimes only — cheap, O(file count) in memory), but
@@ -249,15 +300,18 @@ export function openFTSIndex(db: Database.Database, opts: FTSIndexOptions): FTSI
       let unchanged = 0;
       for (const [rel, mtime] of onDisk) {
         const prior = indexed.get(rel);
-        if (prior === mtime) {
+        if (prior?.file_mtime === mtime && !prior.metadata_pending) {
           unchanged++;
         } else {
           changedRels.push(rel);
         }
       }
+      const prefixes = scanDirs.map((dir) => dir + sep);
       const deletedRels: string[] = [];
       for (const docId of indexed.keys()) {
-        if (!onDisk.has(docId)) deletedRels.push(docId);
+        if (!onDisk.has(docId) && (vaultWide || prefixes.some((prefix) => docId.startsWith(prefix)))) {
+          deletedRels.push(docId);
+        }
       }
 
       let added = 0;
@@ -277,7 +331,7 @@ export function openFTSIndex(db: Database.Database, opts: FTSIndexOptions): FTSI
 
       // Upserts: read + commit one batch at a time so peak memory is bounded
       // to `batchSize` file bodies, not the entire changed set.
-      type Upsert = { rel: string; mtime: number; title: string; body: string };
+      type Upsert = { rel: string; mtime: number; title: string; body: string; meta: FTSNoteMeta };
       const batchSize = Math.max(1, opts.batchSize ?? DEFAULT_SYNC_BATCH_SIZE);
       for (let i = 0; i < changedRels.length; i += batchSize) {
         const batchRels = changedRels.slice(i, i + batchSize);
@@ -288,20 +342,18 @@ export function openFTSIndex(db: Database.Database, opts: FTSIndexOptions): FTSI
             const { data, body } = parseNote(raw);
             const title =
               typeof data.title === 'string' && data.title.length > 0 ? data.title : rel;
-            batch.push({ rel, mtime: onDisk.get(rel)!, title, body });
+            batch.push({ rel, mtime: onDisk.get(rel)!, title, body, meta: toFtsNoteMeta(data) });
           } catch {
             /* unreadable file — leave the prior index entry intact */
           }
         }
         const writeTx = db.transaction((items: Upsert[]) => {
           for (const it of items) {
-            const isNew = !indexed.has(it.rel);
-            // Pass the on-disk mtime so the meta stamp matches what the next
-            // sync sees on disk — `unchanged` skips kick in immediately on
-            // the next run.
-            upsertImpl(it.rel, it.title, it.body, it.mtime);
-            if (isNew) added++;
-            else updated++;
+            const prior = indexed.get(it.rel);
+            if (prior?.file_mtime !== it.mtime) upsertFts(it.rel, it.title, it.body);
+            upsertMeta(it.rel, it.mtime, it.meta);
+            if (prior) updated++;
+            else added++;
           }
         });
         writeTx(batch);
@@ -315,18 +367,13 @@ export function openFTSIndex(db: Database.Database, opts: FTSIndexOptions): FTSI
       return row.n;
     },
 
+    getMetaByDocIds,
+
     getMtimesISO(docIds: string[]): Map<string, string> {
       const out = new Map<string, string>();
-      if (docIds.length === 0) return out;
-      // Build a parameterized IN(...) clause. SQLite caps params per statement
-      // at SQLITE_LIMIT_VARIABLE_NUMBER (default 32 766) — far above any topK.
-      const placeholders = docIds.map(() => '?').join(',');
-      const rows = db
-        .prepare(
-          `SELECT doc_id, file_mtime FROM fts_meta WHERE doc_id IN (${placeholders})`,
-        )
-        .all(...docIds) as Array<{ doc_id: string; file_mtime: number }>;
-      for (const r of rows) out.set(r.doc_id, new Date(r.file_mtime).toISOString());
+      for (const [docId, { mtime }] of getMetaByDocIds(docIds)) {
+        out.set(docId, new Date(mtime).toISOString());
+      }
       return out;
     },
 

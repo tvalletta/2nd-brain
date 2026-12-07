@@ -1,8 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createJobQueue } from '../../src/jobs/queue.js';
+import { acquireFileLock } from '../../src/jobs/lock.js';
+import { LockError } from '../../src/shared/errors.js';
 
 describe('JobQueue', () => {
   let tempDir: string;
@@ -115,6 +117,83 @@ describe('JobQueue', () => {
     const queue2 = createJobQueue(queuePath);
     await queue2.load();
     expect(queue2.size()).toBe(2);
+  });
+
+  it('preserves another writer\'s enqueued job when flushing a stale snapshot', async () => {
+    const queueA = createJobQueue(queuePath);
+    const queueB = createJobQueue(queuePath);
+    await queueB.load();
+
+    const first = await queueA.enqueue({ type: 'rebuild-index' });
+    await queueA.flush();
+    await queueB.flush();
+
+    const persisted = createJobQueue(queuePath);
+    await persisted.load();
+    expect(await persisted.list()).toEqual([expect.objectContaining({ id: first?.id })]);
+  });
+
+  it('preserves another writer\'s completion when persisting a distinct enqueue', async () => {
+    const queueA = createJobQueue(queuePath);
+    const queueB = createJobQueue(queuePath);
+    await queueA.enqueue({ type: 'rebuild-index' });
+    await queueA.flush();
+    await queueB.load();
+
+    const job = await queueA.dequeue();
+    await queueA.complete(job!.id);
+    await queueA.flush();
+    await queueB.enqueue({ type: 'update-backlinks' });
+    await queueB.flush();
+
+    const persisted = createJobQueue(queuePath);
+    await persisted.load();
+    expect(await persisted.list({ status: 'completed' })).toEqual([expect.objectContaining({ id: job!.id })]);
+    expect(await persisted.list({ status: 'pending' })).toEqual([expect.objectContaining({ type: 'update-backlinks' })]);
+  });
+
+  it('persists both enqueues when independent instances flush simultaneously', async () => {
+    const queueA = createJobQueue(queuePath);
+    const queueB = createJobQueue(queuePath);
+    await queueA.enqueue({ type: 'rebuild-index' });
+    await queueB.enqueue({ type: 'update-backlinks' });
+    await Promise.all([queueA.flush(), queueB.flush()]);
+
+    const persisted = createJobQueue(queuePath);
+    await persisted.load();
+    expect((await persisted.list()).map((job) => job.type).sort()).toEqual(['rebuild-index', 'update-backlinks']);
+  });
+
+  it('leaves the committed queue and the pending mutation intact when its write lock times out', async () => {
+    const queue = createJobQueue(queuePath);
+    await queue.enqueue({ type: 'rebuild-index' });
+    await queue.flush();
+    await queue.enqueue({ type: 'update-backlinks' });
+
+    const release = await acquireFileLock(`${queuePath}.lock`);
+    const persisted = createJobQueue(queuePath);
+    try {
+      await expect(queue.flush()).rejects.toBeInstanceOf(LockError);
+      await persisted.load();
+      expect((await persisted.list()).map((job) => job.type)).toEqual(['rebuild-index']);
+    } finally {
+      await release();
+    }
+
+    await queue.flush();
+    await persisted.load();
+    expect((await persisted.list()).map((job) => job.type)).toEqual(['rebuild-index', 'update-backlinks']);
+  });
+
+  it('loads legacy failed jobs with fractional retry timestamps', async () => {
+    const queue = createJobQueue(queuePath);
+    const job = await queue.enqueue({ type: 'rebuild-index' });
+    const retryAfter = Date.now() - 10.5;
+    await writeFile(queuePath, JSON.stringify([{ ...job, retryCount: 1, retryAfter }]));
+
+    const persisted = createJobQueue(queuePath);
+    await persisted.load();
+    expect(await persisted.dequeue()).toMatchObject({ id: job?.id, retryCount: 1 });
   });
 });
 

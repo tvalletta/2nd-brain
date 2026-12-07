@@ -69,6 +69,10 @@ export const embeddingIndexHandler: JobHandler = {
                 updated_at: typeof fm.updated_at === 'string' ? fm.updated_at : undefined,
               },
             })),
+            {
+              project_slug: typeof fm.project_slug === 'string' ? fm.project_slug : undefined,
+              note_type: typeof fm.type === 'string' ? fm.type : undefined,
+            },
           );
         } catch (err) {
           log.warn('Failed to index note', { path, error: err instanceof Error ? err.message : String(err) });

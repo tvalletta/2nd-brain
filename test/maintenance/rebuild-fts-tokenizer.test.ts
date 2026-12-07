@@ -6,7 +6,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { mkdir, writeFile, rm } from 'node:fs/promises';
 import Database from 'better-sqlite3';
 import { openFTSIndex } from '../../src/search/fts-index.js';
-import { rebuildFtsWithStemmer, swapFtsTable } from '../../src/maintenance/rebuild-fts-tokenizer.js';
+import { dropStagingFtsTable, rebuildFtsWithStemmer, swapFtsTable } from '../../src/maintenance/rebuild-fts-tokenizer.js';
 import { openEmbeddingStore } from '../../src/embeddings/store.js';
 import { createDeterministicProvider } from '../../src/embeddings/provider.js';
 
@@ -57,6 +57,24 @@ describe('rebuildFtsWithStemmer', () => {
     // Porter-stemmed: "meeting" and "meetings" collapse to the same stem, so
     // this must match c.md (which only contains "meetings", plural) too.
     expect(rows.some((r) => r.doc_id.endsWith('c.md'))).toBe(true);
+  });
+
+  it('removes the staging table if verification throws after the build', async () => {
+    db.exec('DROP TABLE notes_fts;');
+    await expect(rebuildFtsWithStemmer(db, vaultDir, ['wiki'])).rejects.toThrow('no such table: notes_fts');
+    expect(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'notes_fts_v2'").get()).toBeUndefined();
+  });
+
+  it('can discard a completed staging build twice without changing live search', async () => {
+    const index = openFTSIndex(db, { vaultRoot: vaultDir });
+    await index.sync(['wiki']);
+    await rebuildFtsWithStemmer(db, vaultDir, ['wiki']);
+
+    dropStagingFtsTable(db);
+    dropStagingFtsTable(db);
+
+    expect(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'notes_fts_v2'").get()).toBeUndefined();
+    expect(index.query('architecture', 5).hits.map((hit) => hit.docId)).toEqual(['wiki/b.md']);
   });
 
   it('leaves the embeddings table (sharing this same database file) byte-for-byte untouched across build + swap', async () => {

@@ -1,9 +1,9 @@
-import { describe, it, expect } from 'vitest';
-import { Worker } from 'node:worker_threads';
+import { describe, it, expect, vi } from 'vitest';
 import { spawn } from 'node:child_process';
-import { resolve, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { shouldTrip } from '../../src/mcp/watchdog-worker.js';
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { ModuleKind, ScriptTarget, transpileModule } from 'typescript';
+import { isSleepGap, shouldTrip } from '../../src/mcp/watchdog-worker.js';
 
 describe('shouldTrip', () => {
   it('trips only when the heartbeat is older than the timeout', () => {
@@ -18,85 +18,103 @@ describe('shouldTrip', () => {
   });
 });
 
-// Real Worker-thread coverage. `shouldTrip` above only exercises the pure
-// decision function in the main thread (`workerData` is null there, so the
-// interval-creation branch never runs) -- it can't catch a bug in the
-// worker-entry branch itself. Requires the REAL BUILT
-// `dist/mcp/watchdog-worker.js` (same precedent as
-// test/bin/intel-tick-exit.test.ts spawning `dist/bin/karpathy.js`): a
-// `node:worker_threads` Worker always evaluates its target file as its own
-// module, so there is no meaningful "import straight from src/" equivalent
-// the way daemon.ts's other statically-imported dependencies have.
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-const WORKER_PATH = resolve(ROOT, 'dist/mcp/watchdog-worker.js');
+describe('isSleepGap', () => {
+  it.each([
+    [1000, 30_000, 15_000],
+    [1000, 6000, 5000],
+    [1000, 30_001, 15_000],
+  ])('uses the higher threshold for interval %dms and timeout %dms', (interval, timeout, threshold) => {
+    expect(isSleepGap(1000, 1000 + interval, interval, timeout)).toBe(false);
+    expect(isSleepGap(1000, 1000 + threshold, interval, timeout)).toBe(false);
+    expect(isSleepGap(1000, 1001 + threshold, interval, timeout)).toBe(true);
+  });
+});
 
-describe('watchdog worker entry (real Worker thread)', () => {
-  // Regression test for a real bug found via this task's manual daemon
-  // smoke test: the interval driving the heartbeat check was `.unref()`'d,
-  // which is correct for a timer on the MAIN process (kept alive by the
-  // HTTP server's listening socket regardless) but wrong here -- this
-  // worker thread has no other handle, so un-refing its only interval left
-  // nothing keeping its event loop alive. It exited immediately (code 0)
-  // right after spawning, before ever checking the heartbeat even once,
-  // which made `startWatchdog`'s "respawn on unexpected exit" logic
-  // respawn it again immediately -- an unthrottled, tight respawn loop
-  // (observed live at ~12ms/cycle) that would pin a CPU core indefinitely
-  // in production the moment `daemon.watchdogEnabled` (default `true`) took
-  // effect. `Worker.terminate()` is a hard stop regardless of refs, so
-  // fixing this (dropping `.unref()`) doesn't block clean shutdown.
-  it('stays alive on its own once spawned — does not exit immediately (unref regression)', async () => {
+it('gives the main loop a full timeout to recover after a delayed worker tick', async () => {
+  const sab = new SharedArrayBuffer(8);
+  Atomics.store(new BigInt64Array(sab), 0, 1000n);
+  let nowMs = 1000;
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const clock = vi.spyOn(process.hrtime, 'bigint').mockImplementation(() => BigInt(nowMs) * 1_000_000n);
+  const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
+  vi.doMock('node:worker_threads', () => ({ workerData: { sab, timeoutMs: 30_000, checkIntervalMs: 1000 } }));
+  vi.doMock('node:fs', () => ({ writeSync: vi.fn() }));
+  vi.resetModules();
+  try {
+    // Load the worker entry only after setting its worker data and clock.
+    await import('../../src/mcp/watchdog-worker.js');
+    nowMs += 60_000; // The OS was suspended; only one poll runs when it resumes.
+    vi.advanceTimersByTime(1000);
+    expect(kill).not.toHaveBeenCalled();
+
+    for (let i = 0; i < 30; i++) {
+      nowMs += 1000;
+      vi.advanceTimersByTime(1000);
+    }
+    expect(kill).not.toHaveBeenCalled();
+
+    nowMs += 1000;
+    vi.advanceTimersByTime(1000);
+    expect(kill.mock.calls).toEqual([[process.pid, 'SIGKILL']]);
+  } finally {
+    vi.doUnmock('node:worker_threads');
+    vi.doUnmock('node:fs');
+    vi.resetModules();
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    clock.mockRestore();
+    kill.mockRestore();
+  }
+});
+
+// Run the current worker source in an isolated process: a trip kills the whole process.
+const { outputText } = transpileModule(
+  readFileSync(new URL('../../src/mcp/watchdog-worker.ts', import.meta.url), 'utf8'),
+  { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } },
+);
+const workerUrl = `data:text/javascript,${encodeURIComponent(outputText)}`;
+
+async function runWorker(body: string): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  const script = `
+    const { Worker } = require('node:worker_threads');
     const sab = new SharedArrayBuffer(8);
     const hb = new BigInt64Array(sab);
-    Atomics.store(hb, 0, BigInt(Date.now())); // fresh beat -- must never trip below
-    const worker = new Worker(WORKER_PATH, {
-      workerData: { sab, timeoutMs: 30_000, checkIntervalMs: 20 },
-    });
-    let exited = false;
-    worker.on('exit', () => {
-      exited = true;
-    });
-    try {
-      // Several real check-interval ticks' worth of wall-clock time — long
-      // enough that the pre-fix bug (immediate exit) would already have
-      // flipped `exited` to true well before this resolves.
-      await new Promise((r) => setTimeout(r, 300));
-      expect(exited).toBe(false);
-    } finally {
-      await worker.terminate();
-    }
+    const nowMs = process.hrtime.bigint() / 1_000_000n;
+    const start = (timeoutMs, checkIntervalMs) =>
+      new Worker(new URL(${JSON.stringify(workerUrl)}), { workerData: { sab, timeoutMs, checkIntervalMs } });
+    ${body}
+  `;
+  const child = spawn(process.execPath, ['-e', script], { stdio: 'ignore' });
+  try {
+    const [code, signal] = await once(child, 'exit', { signal: AbortSignal.timeout(8000) });
+    return { code, signal };
+  } catch (error) {
+    child.kill();
+    throw error;
+  }
+}
+
+describe('watchdog worker entry (real Worker thread)', () => {
+  it('stays alive on its own with a fresh monotonic heartbeat', async () => {
+    const result = await runWorker(`
+      Atomics.store(hb, 0, nowMs);
+      const worker = start(30_000, 20);
+      // Let the real worker's own timer keep it alive across several polls.
+      worker.once('online', () => {
+        setTimeout(async () => {
+          const code = await worker.terminate();
+          process.exitCode = code === 1 ? 0 : 1;
+        }, 300);
+      });
+    `);
+    expect(result).toEqual({ code: 0, signal: null });
   }, 10_000);
 
-  // End-to-end trip behavior, in an ISOLATED CHILD PROCESS rather than a
-  // Worker spawned directly in this test's own process: `workerData`
-  // deliberately calls `process.kill(process.pid, 'SIGKILL')` on trip, and
-  // `worker_threads` share their owning process's PID -- calling this
-  // in-process would SIGKILL the vitest test runner itself. Spawning a
-  // throwaway child process that creates its own worker keeps that
-  // self-inflicted SIGKILL confined to the child.
   it('a genuinely stale heartbeat trips and SIGKILLs its own (isolated) process', async () => {
-    const script = [
-      "const { Worker } = require('node:worker_threads');",
-      'const sab = new SharedArrayBuffer(8);',
-      'const hb = new BigInt64Array(sab);',
-      'Atomics.store(hb, 0, BigInt(Date.now() - 10_000));', // already 10s stale
-      `new Worker(${JSON.stringify(WORKER_PATH)}, { workerData: { sab, timeoutMs: 50, checkIntervalMs: 10 } });`,
-    ].join('\n');
-
-    const child = spawn(process.execPath, ['-e', script], { stdio: 'ignore' });
-    const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
-      (resolveExit, reject) => {
-        const timer = setTimeout(() => {
-          child.kill();
-          reject(new Error('child did not exit within 8s'));
-        }, 8_000);
-        child.on('exit', (code, signal) => {
-          clearTimeout(timer);
-          resolveExit({ code, signal });
-        });
-        child.on('error', reject);
-      },
-    );
-
+    const result = await runWorker(`
+      Atomics.store(hb, 0, nowMs - 10_000n);
+      start(50, 10);
+    `);
     expect(result.signal).toBe('SIGKILL');
   }, 10_000);
 });

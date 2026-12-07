@@ -1,14 +1,16 @@
 import { resolve, join, dirname } from 'node:path';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import * as sqliteVec from 'sqlite-vec';
 
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+
 // Load .env from project root synchronously so env vars are available before any client is created
 try {
-  const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../');
-  const env = readFileSync(join(root, '.env'), 'utf-8');
+  const env = readFileSync(join(repoRoot, '.env'), 'utf-8');
   for (const line of env.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
@@ -19,7 +21,7 @@ try {
     if (key && !(key in process.env)) process.env[key] = val;
   }
 } catch { /* no .env — fine */ }
-import { ensureDir } from '../shared/fs-utils.js';
+import { atomicWrite, ensureDir } from '../shared/fs-utils.js';
 import { DEFAULT_VAULT_DIRS, GLOBAL_CONFIG_PATH } from '../config/defaults.js';
 import { loadConfig, loadConfigOrNull } from '../config/loader.js';
 import { createFsAdapter } from '../vault/fs-adapter.js';
@@ -114,15 +116,52 @@ No pages yet. Pages will be listed here after the first maintenance run.
 ${CLOSE_TAG('pages')}
 `;
 
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export async function readJsonObjectSafe(filePath: string): Promise<Record<string, unknown>> {
+  let text: string;
+  try {
+    text = await readFile(filePath, 'utf-8');
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return {};
+    throw new Error(`Cannot read ${filePath}${err instanceof Error ? `: ${err.message}` : ''}`, { cause: err });
+  }
+
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`Invalid JSON in ${filePath}`, { cause: err });
+  }
+  if (!isJsonObject(value)) throw new Error(`Expected a JSON object in ${filePath}`);
+  return value;
+}
+
+function optionalJsonObjectField(config: Record<string, unknown>, field: string, filePath: string): Record<string, unknown> | undefined {
+  const value = config[field];
+  if (value === undefined || isJsonObject(value)) return value;
+  throw new Error(`Expected "${field}" to be a JSON object in ${filePath}`);
+}
+
+function quoteShellPath(path: string): string {
+  return `"${path.replace(/["\\$`]/g, '\\$&')}"`;
+}
+
 async function initCommand(vaultPath?: string): Promise<void> {
   const root = resolve(process.cwd());
   const vault = resolve(root, vaultPath ?? 'vault');
+  const globalConfig = await readJsonObjectSafe(GLOBAL_CONFIG_PATH);
+  const defaults = optionalJsonObjectField(globalConfig, 'defaults', GLOBAL_CONFIG_PATH);
+  const projects = optionalJsonObjectField(globalConfig, 'projects', GLOBAL_CONFIG_PATH);
+  const adapter = createFsAdapter(vault);
 
   log.info('Initializing Karpathy vault', { vault });
 
   // Create vault directories
   for (const dir of DEFAULT_VAULT_DIRS) {
-    await ensureDir(join(vault, dir));
+    await adapter.ensureFolder(dir);
   }
 
   // Create .karpathy state dirs in project root
@@ -130,28 +169,14 @@ async function initCommand(vaultPath?: string): Promise<void> {
   await ensureDir(join(root, '.karpathy', 'locks'));
   await ensureDir(join(root, '.karpathy', 'logs'));
 
-  // Write CLAUDE.md
-  const claudeMdPath = join(vault, 'CLAUDE.md');
-  await writeFile(claudeMdPath, CLAUDE_MD_TEMPLATE, 'utf-8');
-
-  // Write wiki index
-  const indexPath = join(vault, 'wiki', '_index.md');
-  await writeFile(indexPath, WIKI_INDEX_TEMPLATE, 'utf-8');
-
-  // Write/update global config at ~/.karpathy/config.json
-  await ensureDir(join(GLOBAL_CONFIG_PATH, '..'));
-
-  let globalConfig: { defaults?: Record<string, unknown>; projects?: Record<string, unknown> } = {};
-  try {
-    const existing = await import('node:fs/promises').then((fs) =>
-      fs.readFile(GLOBAL_CONFIG_PATH, 'utf-8'),
-    );
-    globalConfig = JSON.parse(existing) as typeof globalConfig;
-  } catch {
-    // No existing global config — start fresh
+  if (!(await adapter.exists('CLAUDE.md'))) {
+    await adapter.atomicWrite('CLAUDE.md', CLAUDE_MD_TEMPLATE);
+  }
+  if (!(await adapter.exists('wiki/_index.md'))) {
+    await adapter.atomicWrite('wiki/_index.md', WIKI_INDEX_TEMPLATE);
   }
 
-  if (!globalConfig.defaults) {
+  if (defaults === undefined) {
     const llmDefaults = LLMConfigSchema.parse({});
     const ingestDefaults = IngestConfigSchema.parse({});
     const maintDefaults = MaintenanceConfigSchema.parse({});
@@ -161,13 +186,15 @@ async function initCommand(vaultPath?: string): Promise<void> {
       ingest: { watchEnabled: ingestDefaults.watchEnabled, watchPaths: ingestDefaults.watchPaths },
       maintenance: { autoBacklinks: maintDefaults.autoBacklinks, autoIndexes: maintDefaults.autoIndexes, reviewEnabled: maintDefaults.reviewEnabled },
     };
+  } else if (vaultPath !== undefined) {
+    defaults.vaultPath = vault;
   }
 
-  if (!globalConfig.projects) globalConfig.projects = {};
+  globalConfig.projects = projects ?? {};
 
-  await writeFile(GLOBAL_CONFIG_PATH, JSON.stringify(globalConfig, null, 2) + '\n', 'utf-8');
+  await atomicWrite(GLOBAL_CONFIG_PATH, JSON.stringify(globalConfig, null, 2) + '\n');
 
-  log.info('Vault initialized successfully', { globalConfigPath: GLOBAL_CONFIG_PATH, claudeMdPath });
+  log.info('Vault initialized successfully', { globalConfigPath: GLOBAL_CONFIG_PATH, claudeMdPath: join(vault, 'CLAUDE.md') });
   process.stdout.write(
     `Vault initialized at ${vault}\nGlobal config updated at ${GLOBAL_CONFIG_PATH}\n`,
   );
@@ -594,9 +621,8 @@ async function reingestCommand(args: string[]): Promise<void> {
 }
 
 async function installMcpCommand(): Promise<void> {
-  const { readFile: rf, writeFile: wf } = await import('node:fs/promises');
-  const { homedir } = await import('node:os');
-  const serverPath = resolve(process.cwd(), 'dist', 'mcp', 'server.js');
+  const home = homedir();
+  const serverPath = join(repoRoot, 'dist', 'mcp', 'server.js');
   const registered: string[] = [];
 
   const mcpEntry = {
@@ -604,92 +630,37 @@ async function installMcpCommand(): Promise<void> {
     args: [serverPath],
   };
 
-  // 1. Claude Code — ~/.claude/settings.json (under mcpServers)
-  const claudeSettingsPath = join(homedir(), '.claude', 'settings.json');
-  try {
-    let claudeSettings: Record<string, unknown>;
+  const targets = [
+    ['Claude Code', join(home, '.claude', 'settings.json')],
+    ['Claude Desktop', join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json')],
+    ['Cursor IDE', join(home, '.cursor', 'mcp.json')],
+    ['ChatGPT Desktop', join(home, 'Library', 'Application Support', 'com.openai.atlas', 'mcp.json')],
+  ];
+
+  for (const [client, path] of targets) {
     try {
-      claudeSettings = JSON.parse(await rf(claudeSettingsPath, 'utf-8'));
-    } catch {
-      claudeSettings = {};
+      const config = await readJsonObjectSafe(path);
+      const servers = optionalJsonObjectField(config, 'mcpServers', path) ?? {};
+      servers.karpathy = mcpEntry;
+      config.mcpServers = servers;
+      await atomicWrite(path, JSON.stringify(config, null, 2) + '\n');
+      registered.push(`  ${client}: ${path}`);
+    } catch (err) {
+      log.error(`Failed to register in ${client}`, { error: (err as Error).message });
+      process.exitCode = 1;
     }
-    const mcpServers = (claudeSettings.mcpServers ?? {}) as Record<string, unknown>;
-    mcpServers.karpathy = mcpEntry;
-    claudeSettings.mcpServers = mcpServers;
-    await ensureDir(join(homedir(), '.claude'));
-    await wf(claudeSettingsPath, JSON.stringify(claudeSettings, null, 2) + '\n', 'utf-8');
-    registered.push(`  Claude Code: ${claudeSettingsPath}`);
-  } catch (err) {
-    log.error('Failed to register in Claude Code', { error: (err as Error).message });
   }
 
-  // 2. Claude Desktop — ~/Library/Application Support/Claude/claude_desktop_config.json (under mcpServers)
-  const claudeDesktopPath = join(homedir(), 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json');
-  try {
-    let desktopConfig: Record<string, unknown>;
-    try {
-      desktopConfig = JSON.parse(await rf(claudeDesktopPath, 'utf-8'));
-    } catch {
-      desktopConfig = {};
-    }
-    const desktopServers = (desktopConfig.mcpServers ?? {}) as Record<string, unknown>;
-    desktopServers.karpathy = mcpEntry;
-    desktopConfig.mcpServers = desktopServers;
-    await ensureDir(join(homedir(), 'Library', 'Application Support', 'Claude'));
-    await wf(claudeDesktopPath, JSON.stringify(desktopConfig, null, 2) + '\n', 'utf-8');
-    registered.push(`  Claude Desktop: ${claudeDesktopPath}`);
-  } catch (err) {
-    log.error('Failed to register in Claude Desktop', { error: (err as Error).message });
+  if (registered.length > 0) {
+    process.stdout.write(`MCP server registered in:\n${registered.join('\n')}\n`);
+    process.stdout.write('\nNote: Restart each application to pick up the new MCP server.\n');
+    process.stdout.write('ChatGPT Desktop may require manual setup via Settings > Tools.\n');
   }
-
-  // 3. Cursor IDE — ~/.cursor/mcp.json (under mcpServers)
-  const cursorMcpPath = join(homedir(), '.cursor', 'mcp.json');
-  try {
-    let cursorConfig: Record<string, unknown>;
-    try {
-      cursorConfig = JSON.parse(await rf(cursorMcpPath, 'utf-8'));
-    } catch {
-      cursorConfig = {};
-    }
-    const cursorServers = (cursorConfig.mcpServers ?? {}) as Record<string, unknown>;
-    cursorServers.karpathy = mcpEntry;
-    cursorConfig.mcpServers = cursorServers;
-    await ensureDir(join(homedir(), '.cursor'));
-    await wf(cursorMcpPath, JSON.stringify(cursorConfig, null, 2) + '\n', 'utf-8');
-    registered.push(`  Cursor IDE: ${cursorMcpPath}`);
-  } catch (err) {
-    log.error('Failed to register in Cursor', { error: (err as Error).message });
-  }
-
-  // 4. ChatGPT Desktop (Atlas) — ~/Library/Application Support/com.openai.atlas/mcp.json
-  //    Note: ChatGPT Desktop may require manual setup via Settings > Tools in the app UI.
-  //    We write the config file in case the app reads from it.
-  const chatgptPath = join(homedir(), 'Library', 'Application Support', 'com.openai.atlas', 'mcp.json');
-  try {
-    let chatgptConfig: Record<string, unknown>;
-    try {
-      chatgptConfig = JSON.parse(await rf(chatgptPath, 'utf-8'));
-    } catch {
-      chatgptConfig = {};
-    }
-    const chatgptServers = (chatgptConfig.mcpServers ?? {}) as Record<string, unknown>;
-    chatgptServers.karpathy = mcpEntry;
-    chatgptConfig.mcpServers = chatgptServers;
-    await ensureDir(join(homedir(), 'Library', 'Application Support', 'com.openai.atlas'));
-    await wf(chatgptPath, JSON.stringify(chatgptConfig, null, 2) + '\n', 'utf-8');
-    registered.push(`  ChatGPT Desktop: ${chatgptPath}`);
-  } catch (err) {
-    log.error('Failed to register in ChatGPT Desktop', { error: (err as Error).message });
-  }
-
-  process.stdout.write(`MCP server registered in:\n${registered.join('\n')}\n`);
-  process.stdout.write('\nNote: Restart each application to pick up the new MCP server.\n');
-  process.stdout.write('ChatGPT Desktop may require manual setup via Settings > Tools.\n');
 }
 
 /**
  * Merge Karpathy hooks into existing settings hooks, preserving non-Karpathy entries.
- * Karpathy hooks are identified by their command containing 'karpathy.js hook'.
+ * Recognizes both legacy unquoted and current quoted script paths.
  */
 export function mergeHooks(
   existingHooks: Record<string, unknown[]>,
@@ -697,7 +668,7 @@ export function mergeHooks(
 ): Record<string, unknown[]> {
   const isKarpathyHook = (entry: unknown): boolean => {
     const e = entry as { hooks?: Array<{ command?: string }> };
-    return e?.hooks?.some?.((h) => typeof h.command === 'string' && h.command.includes('karpathy.js hook')) ?? false;
+    return e?.hooks?.some?.((h) => typeof h.command === 'string' && /karpathy\.js"? hook /.test(h.command)) ?? false;
   };
 
   const merged: Record<string, unknown[]> = { ...existingHooks };
@@ -712,18 +683,9 @@ export function mergeHooks(
 }
 
 async function installHooksCommand(): Promise<void> {
-  const { readFile: rf, writeFile: wf } = await import('node:fs/promises');
-  const { homedir } = await import('node:os');
   const settingsPath = join(homedir(), '.claude', 'settings.json');
-  const distPath = resolve(process.cwd(), 'dist', 'bin', 'karpathy.js');
-
-  let settings: Record<string, unknown>;
-  try {
-    settings = JSON.parse(await rf(settingsPath, 'utf-8'));
-  } catch {
-    settings = {};
-  }
-
+  const distPath = quoteShellPath(join(repoRoot, 'dist', 'bin', 'karpathy.js'));
+  const settings = await readJsonObjectSafe(settingsPath);
   const cmd = (event: string) => `node ${distPath} hook ${event}`;
 
   const karpathyHooks: Record<string, unknown[]> = {
@@ -744,10 +706,9 @@ async function installHooksCommand(): Promise<void> {
     ],
   };
 
-  const existingHooks = (settings.hooks ?? {}) as Record<string, unknown[]>;
+  const existingHooks = (optionalJsonObjectField(settings, 'hooks', settingsPath) ?? {}) as Record<string, unknown[]>;
   settings.hooks = mergeHooks(existingHooks, karpathyHooks);
-  await ensureDir(join(homedir(), '.claude'));
-  await wf(settingsPath, JSON.stringify(settings, null, 2) + '\n', 'utf-8');
+  await atomicWrite(settingsPath, JSON.stringify(settings, null, 2) + '\n');
   process.stdout.write(`Hooks installed to ${settingsPath}\n`);
 }
 
@@ -1709,11 +1670,13 @@ async function maintenanceCommand(args: string[]): Promise<void> {
     // "no such module: vec0" (the module is registered per-connection, not
     // per-file). Load it before any DDL/rebuild runs, matching the exact
     // pattern store.ts uses when it opens this same file.
-    sqliteVec.load(db);
+    let hasStagingTable = false;
     try {
+      sqliteVec.load(db);
       const { rebuildFtsWithStemmer, swapFtsTable } = await import('../maintenance/rebuild-fts-tokenizer.js');
       const vaultDirs = ['.'];
       process.stdout.write('Building new Porter-stemmed FTS table (does not touch the live table yet)...\n');
+      hasStagingTable = true;
       const result = await rebuildFtsWithStemmer(db, config.vaultPath, vaultDirs);
       process.stdout.write(
         `Old table: ${result.oldCount} rows. New table: ${result.newCount} rows. Sample queries OK: ${result.sampleQueriesOk}.\n`,
@@ -1735,11 +1698,16 @@ async function maintenanceCommand(args: string[]): Promise<void> {
         return;
       }
       swapFtsTable(db);
+      hasStagingTable = false;
       process.stdout.write(
         'Swap complete. Old table preserved as notes_fts_old for one verification cycle — drop it manually once confirmed working.\n',
       );
     } finally {
-      db.close();
+      try {
+        if (hasStagingTable) db.exec('DROP TABLE IF EXISTS notes_fts_v2;');
+      } finally {
+        db.close();
+      }
     }
   }
 }
@@ -1842,19 +1810,21 @@ async function daemonInstallCommand(args: string[]): Promise<void> {
     throw new Error(`--port must be an integer, got: ${portArg}`);
   }
 
-  // bin/karpathy-with-env.sh lives at the repo root, i.e. two levels up from
-  // this file's own location (dist/bin/karpathy.js -> <repoRoot>/bin/...).
-  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../');
+  const daemonRoot = config.projectRoot ?? projectRoot;
   const scriptPath = join(repoRoot, 'bin', 'karpathy-with-env.sh');
 
   const plist = renderDaemonPlist({
     port,
-    projectRoot: config.projectRoot ?? projectRoot,
+    projectRoot: daemonRoot,
     heapMb: config.daemon.heapMb,
     scriptPath,
   });
 
-  const { homedir } = await import('node:os');
+  const configuredLogDir = join(daemonRoot, config.logDir);
+  const launchdLogDir = join(daemonRoot, '.karpathy', 'logs');
+  await ensureDir(configuredLogDir);
+  if (launchdLogDir !== configuredLogDir) await ensureDir(launchdLogDir);
+
   const targetPath = join(homedir(), 'Library', 'LaunchAgents', 'com.karpathy.daemon.plist');
   const result = await installDaemonPlist({ targetPath, plist });
 
@@ -1862,6 +1832,11 @@ async function daemonInstallCommand(args: string[]): Promise<void> {
     process.stdout.write(`Existing plist backed up to ${result.backupPath}\n`);
   }
   process.stdout.write(`Wrote ${result.path}\n\n`);
+  const statusArgs = [
+    ...(port !== config.daemon.port ? ['--port', String(port)] : []),
+    ...(daemonRoot !== process.cwd() ? ['--project-root', quoteShellPath(daemonRoot)] : []),
+  ];
+  const statusCommand = ['karpathy daemon status', ...statusArgs].join(' ');
   process.stdout.write(
     [
       'Manual next steps (not run automatically by this command):',
@@ -1869,7 +1844,7 @@ async function daemonInstallCommand(args: string[]): Promise<void> {
       '  launchctl unload ~/Library/LaunchAgents/com.karpathy.daemon.plist 2>/dev/null || true',
       '  launchctl load ~/Library/LaunchAgents/com.karpathy.daemon.plist',
       '',
-      'Then verify with `karpathy daemon status`. Once healthy, migrate the carpathi MCP config',
+      `Then verify with \`${statusCommand}\`. Once healthy, migrate the carpathi MCP config`,
       'in ~/.claude.json and ~/.claude/settings.json from stdio to (back up both files first):',
       '',
       `  "carpathi": { "type": "http", "url": "http://${config.daemon.host}:${port}/mcp" }`,

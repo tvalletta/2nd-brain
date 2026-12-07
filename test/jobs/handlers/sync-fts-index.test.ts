@@ -129,10 +129,13 @@ describe('sync-fts-index handler', () => {
     expect(readIndexedDocs()).not.toContain('wiki/x.md');
   });
 
-  it('single-file mode upserts only the named file', async () => {
-    await vault.create('wiki/single.md', '---\ntitle: Single\n---\nsingle file content');
-    await syncFtsIndexHandler.execute(makeJob({ file: 'wiki/single.md' }), makeCtx());
-    expect(readIndexedDocs()).toContain('wiki/single.md');
+  it('indexes a watcher addition without evicting existing notes in other folders', async () => {
+    await vault.create('wiki/projects/existing.md', 'existing project');
+    await syncFtsIndexHandler.execute(makeJob(), makeCtx());
+
+    await vault.create('wiki/concepts/single.md', 'single new concept');
+    await syncFtsIndexHandler.execute(makeJob({ file: 'wiki/concepts/single.md' }), makeCtx());
+    expect(readIndexedDocs().sort()).toEqual(['wiki/concepts/single.md', 'wiki/projects/existing.md']);
   });
 
   it('single-file delete payload removes the named file', async () => {

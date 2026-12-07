@@ -112,6 +112,46 @@ describe('fts-index', () => {
     const { hits: titledHit } = index.query('My Title', 1);
     expect(titledHit[0]?.docId).toBe('wiki/titled.md');
   });
+
+  it('only removes missing notes inside normalized scan directories', async () => {
+    for (const folder of ['folder-a', 'folder-a-other', 'folder-b']) {
+      await mkdir(join(dir, folder));
+      await writeFile(join(dir, folder, 'note.md'), 'shared search term');
+    }
+    await index.sync(['.']);
+    await unlink(join(dir, 'folder-a', 'note.md'));
+    await unlink(join(dir, 'folder-a-other', 'note.md'));
+
+    expect((await index.sync(['./folder-a/'])).removed).toBe(1);
+    expect(index.query('shared', 5).hits.map((hit) => hit.docId).sort()).toEqual([
+      'folder-a-other/note.md', 'folder-b/note.md',
+    ]);
+    expect((await index.sync([''])).removed).toBe(1);
+    expect(index.query('shared', 5).hits.map((hit) => hit.docId)).toEqual(['folder-b/note.md']);
+  });
+
+  it('backfills frontmatter for existing index rows even when file mtimes have not changed', async () => {
+    const mtime = 1_700_000_000_000;
+    const mtimeDate = new Date(mtime);
+    await writeFile(join(dir, 'legacy.md'), '---\nproject_slug: alpha\ntype: project_spec\n---\nlegacybody');
+    await utimes(join(dir, 'legacy.md'), mtimeDate, mtimeDate);
+    index.upsert('legacy.md', 'Legacy note', 'legacybody', mtime);
+    db.exec(`
+      DROP TABLE fts_meta;
+      CREATE TABLE fts_meta (doc_id TEXT PRIMARY KEY, file_mtime INTEGER NOT NULL, indexed_at TEXT NOT NULL);
+    `);
+    db.prepare('INSERT INTO fts_meta VALUES (?, ?, ?)').run('legacy.md', mtime, mtimeDate.toISOString());
+
+    const migrated = openFTSIndex(db, { vaultRoot: dir });
+    expect(migrated.getMtimesISO(['legacy.md']).get('legacy.md')).toBe(mtimeDate.toISOString());
+    await migrated.sync(['.']);
+    expect(migrated.getMetaByDocIds(['legacy.md', 'missing.md'])).toEqual(new Map([
+      ['legacy.md', { mtime, project_slug: 'alpha', note_type: 'project_spec' }],
+    ]));
+    const reopened = openFTSIndex(db, { vaultRoot: dir });
+    expect(await reopened.sync(['.'])).toEqual({ added: 0, updated: 0, removed: 0, unchanged: 1 });
+    expect(reopened.query('legacybody', 5).hits.map((hit) => hit.docId)).toEqual(['legacy.md']);
+  });
 });
 
 describe('sanitizeFtsQuery', () => {

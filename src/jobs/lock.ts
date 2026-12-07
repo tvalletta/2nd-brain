@@ -1,7 +1,90 @@
-import { writeFile, readFile, unlink, stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { open, readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { z } from 'zod';
 import { ensureDir } from '../shared/fs-utils.js';
 import { LockError } from '../shared/errors.js';
+
+const LockRecordSchema = z.object({
+  pid: z.number().int().positive().max(2_147_483_647),
+  token: z.string().optional(),
+});
+
+function hasCode(error: unknown, code: string): boolean {
+  return error instanceof Error && 'code' in error && error.code === code;
+}
+
+async function readLock(lockPath: string) {
+  try {
+    const raw = await readFile(lockPath, 'utf-8');
+    return LockRecordSchema.safeParse(JSON.parse(raw)).data;
+  } catch (error) {
+    // An exclusive opener may not have written its PID yet.
+    if (hasCode(error, 'ENOENT') || error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
+async function isStale(lockPath: string): Promise<boolean> {
+  const owner = await readLock(lockPath);
+  if (!owner) return false;
+  try {
+    process.kill(owner.pid, 0);
+    return false;
+  } catch (error) {
+    return hasCode(error, 'ESRCH');
+  }
+}
+
+async function openExclusive(lockPath: string) {
+  try {
+    return await open(lockPath, 'wx');
+  } catch (error) {
+    if (hasCode(error, 'EEXIST')) return null;
+    throw error;
+  }
+}
+
+async function unlinkIfPresent(lockPath: string): Promise<void> {
+  try {
+    await unlink(lockPath);
+  } catch (error) {
+    if (!hasCode(error, 'ENOENT')) throw error;
+  }
+}
+
+export async function acquireFileLock(lockPath: string, path = lockPath): Promise<() => Promise<void>> {
+  let handle = await openExclusive(lockPath);
+  if (!handle && await isStale(lockPath)) {
+    // Serialize stale removals so a second reaper cannot unlink the replacement.
+    const releaseReaper = await acquireFileLock(`${lockPath}.reap`, path);
+    try {
+      if (await isStale(lockPath)) await unlinkIfPresent(lockPath);
+    } finally {
+      await releaseReaper();
+    }
+    handle = await openExclusive(lockPath);
+  }
+  if (!handle) throw new LockError(`Lock held by another process for ${path}`);
+
+  const token = randomUUID();
+  try {
+    try {
+      await handle.writeFile(JSON.stringify({ pid: process.pid, token, path, acquiredAt: new Date().toISOString() }));
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    await unlinkIfPresent(lockPath);
+    throw error;
+  }
+
+  let releasing: Promise<void> | undefined;
+  return () => releasing ??= readLock(lockPath).then(async (owner) => {
+    if (owner?.token === token) await unlinkIfPresent(lockPath);
+  });
+}
 
 export interface FileLock {
   acquire(path: string, timeoutMs?: number): Promise<() => Promise<void>>;
@@ -9,81 +92,38 @@ export interface FileLock {
 }
 
 export function createFileLock(lockDir: string): FileLock {
-  const inFlight = new Map<string, Promise<void>>();
+  const inFlight = new Map<string, () => Promise<void>>();
 
   function lockFilePath(targetPath: string): string {
     const safe = targetPath.replace(/[^a-zA-Z0-9]/g, '_');
     return join(lockDir, `${safe}.lock`);
   }
 
-  async function isStale(lockPath: string): Promise<boolean> {
-    try {
-      const content = await readFile(lockPath, 'utf-8');
-      const { pid } = JSON.parse(content);
-      try {
-        process.kill(pid, 0);
-        return false; // Process still alive
-      } catch {
-        return true; // Process gone — stale lock
-      }
-    } catch {
-      return true; // Can't read — treat as stale
-    }
-  }
-
   return {
     async acquire(path, timeoutMs = 5000) {
-      // In-process guard: wait for any in-flight operation on same path
-      const existing = inFlight.get(path);
-      if (existing) {
-        const deadline = Date.now() + timeoutMs;
-        while (inFlight.has(path)) {
-          if (Date.now() > deadline) {
-            throw new LockError(`Timeout waiting for in-process lock on ${path}`);
-          }
-          await new Promise((r) => setTimeout(r, 50));
-        }
-      }
-
-      // Cross-process guard: .lock file
-      await ensureDir(lockDir);
       const lockPath = lockFilePath(path);
-
-      try {
-        await stat(lockPath);
-        // Lock file exists — check if stale
-        if (await isStale(lockPath)) {
-          await unlink(lockPath);
-        } else {
-          throw new LockError(`Lock held by another process for ${path}`);
+      const deadline = Date.now() + timeoutMs;
+      while (inFlight.has(lockPath)) {
+        if (Date.now() >= deadline) {
+          throw new LockError(`Timeout waiting for in-process lock on ${path}`);
         }
-      } catch (err) {
-        if (err instanceof LockError) throw err;
-        // File doesn't exist — good, we can proceed
+        await delay(50);
       }
 
-      const lockData = JSON.stringify({ pid: process.pid, path, acquiredAt: new Date().toISOString() });
-      await writeFile(lockPath, lockData, 'utf-8');
-
-      // Track in-process
-      let resolveInFlight: () => void;
-      const promise = new Promise<void>((r) => { resolveInFlight = r; });
-      inFlight.set(path, promise);
-
-      // Return release function
+      await ensureDir(lockDir);
+      const release = await acquireFileLock(lockPath, path);
+      inFlight.set(lockPath, release);
       return async () => {
         try {
-          await unlink(lockPath);
-        } catch {
-          // Lock file already gone — fine
+          await release();
+        } finally {
+          if (inFlight.get(lockPath) === release) inFlight.delete(lockPath);
         }
-        inFlight.delete(path);
-        resolveInFlight!();
       };
     },
 
     isLocked(path) {
-      return inFlight.has(path);
+      return inFlight.has(lockFilePath(path));
     },
   };
 }

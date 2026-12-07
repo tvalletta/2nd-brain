@@ -130,7 +130,7 @@ describe('JobRunner', () => {
     expect(count).toBe(0);
   });
 
-  it('retries a TransientLLMError job indefinitely instead of marking it failed, and sends exactly one stuck-job alert', async () => {
+  it('uses the transient retry limit independently of maxRetries and alerts only once', async () => {
     vi.useFakeTimers();
     try {
       vi.clearAllMocks();
@@ -151,7 +151,7 @@ describe('JobRunner', () => {
         vaultPath: tempDir,
         projectRoot: tempDir,
         notifications: { slack: { enabled: true, webhookUrl: 'https://example.com/webhook' } },
-        jobs: { transientRetry: { alertAfterMs: 0, backoffCeilingMs: 60_000 } },
+        jobs: { transientRetry: { alertAfterMs: 0, backoffCeilingMs: 60_000, maxTransientRetries: 5 } },
       });
 
       const runner = createJobRunner({
@@ -167,10 +167,16 @@ describe('JobRunner', () => {
 
       const jobs = await queue.list();
       expect(jobs).toHaveLength(1);
-      expect(jobs[0].status).toBe('pending'); // never 'failed', unlike the bounded path
+      expect(jobs[0].status).toBe('pending');
       expect(jobs[0].transientRetryCount).toBe(5);
       expect(jobs[0].retryCount).toBe(0); // untouched
       expect(sendSlackNotification).toHaveBeenCalledTimes(1); // one alert, not five
+
+      expect(await runner.runAll()).toBe(1);
+      const [failed] = await queue.list({ status: 'failed' });
+      expect(failed?.transientRetryCount).toBe(6);
+      expect(await runner.runAll()).toBe(0);
+      expect(sendSlackNotification).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }
@@ -216,6 +222,35 @@ describe('JobRunner', () => {
     expect(executed).toBe(false);
     const pending = await queue.list({ status: 'pending' });
     expect(pending).toHaveLength(1); // job untouched, stays for the next drain
+    const persisted = createJobQueue(join(tempDir, 'queue.json'));
+    await persisted.load();
+    expect(await persisted.list({ status: 'pending' })).toEqual([expect.objectContaining({ type: 'rebuild-index' })]);
+  });
+
+  it('does not replay work completed after a second runner loaded its queue', async () => {
+    const queuePath = join(tempDir, 'queue.json');
+    const lockDir = join(tempDir, 'locks');
+    const queueA = createJobQueue(queuePath);
+    const queueB = createJobQueue(queuePath);
+    await queueA.enqueue({ type: 'rebuild-index' });
+    await queueA.flush();
+    await queueB.load();
+    const executed: JobType[] = [];
+    const handler: JobHandler = { async execute(job) { executed.push(job.type); } };
+    const handlers = new Map<JobType, JobHandler>([
+      ['rebuild-index', handler], ['update-backlinks', handler],
+    ]);
+    const runnerA = createJobRunner({
+      queue: queueA, lock: createFileLock(lockDir), handlers, vaultPath: tempDir, projectRoot: tempDir, ...runnerDefaults(),
+    });
+    const runnerB = createJobRunner({
+      queue: queueB, lock: createFileLock(lockDir), handlers, vaultPath: tempDir, projectRoot: tempDir, ...runnerDefaults(),
+    });
+
+    expect(await runnerA.runAll()).toBe(1);
+    await queueB.enqueue({ type: 'update-backlinks' });
+    expect(await runnerB.runAll()).toBe(1);
+    expect(executed).toEqual(['rebuild-index', 'update-backlinks']);
   });
 
   it('drains normally when no other process holds the queue-runner lock', async () => {

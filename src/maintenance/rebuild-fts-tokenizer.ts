@@ -62,6 +62,11 @@ export interface RebuildResult {
   sampleQueriesOk: boolean;
 }
 
+/** Discard a staged rebuild without touching the live or rollback tables. */
+export function dropStagingFtsTable(db: Database.Database): void {
+  db.exec('DROP TABLE IF EXISTS notes_fts_v2;');
+}
+
 /** Builds a NEW `notes_fts_v2` table (Porter-stemmed tokenizer) and
  * populates it from the vault, WITHOUT touching the existing live
  * `notes_fts` table at all. Call `swapFtsTable` separately, only after
@@ -71,56 +76,61 @@ export async function rebuildFtsWithStemmer(
   vaultRoot: string,
   vaultDirs: string[],
 ): Promise<RebuildResult> {
-  db.exec(`DROP TABLE IF EXISTS notes_fts_v2;`);
-  db.exec(`
-    CREATE VIRTUAL TABLE notes_fts_v2 USING fts5(
-      doc_id UNINDEXED,
-      title,
-      body,
-      tokenize = 'porter unicode61'
-    );
-  `);
+  dropStagingFtsTable(db);
+  try {
+    db.exec(`
+      CREATE VIRTUAL TABLE notes_fts_v2 USING fts5(
+        doc_id UNINDEXED,
+        title,
+        body,
+        tokenize = 'porter unicode61'
+      );
+    `);
 
-  const insertStmt = db.prepare(`INSERT INTO notes_fts_v2 (doc_id, title, body) VALUES (?, ?, ?)`);
-  const insertMany = db.transaction((rows: Array<{ rel: string; title: string; body: string }>) => {
-    for (const row of rows) insertStmt.run(row.rel, row.title, row.body);
-  });
+    const insertStmt = db.prepare(`INSERT INTO notes_fts_v2 (doc_id, title, body) VALUES (?, ?, ?)`);
+    const insertMany = db.transaction((rows: Array<{ rel: string; title: string; body: string }>) => {
+      for (const row of rows) insertStmt.run(row.rel, row.title, row.body);
+    });
 
-  const rows: Array<{ rel: string; title: string; body: string }> = [];
-  for (const dir of vaultDirs) {
-    const absDir = resolve(vaultRoot, dir);
-    for await (const entry of walkMarkdown(absDir, vaultRoot)) {
-      try {
-        const raw = await readFile(resolve(vaultRoot, entry.rel), 'utf-8');
-        const { data, body } = parseNote(raw);
-        const title = typeof data.title === 'string' && data.title.length > 0 ? data.title : entry.rel;
-        rows.push({ rel: entry.rel, title, body });
-      } catch {
-        /* unreadable file — skip, matches fts-index.ts's existing sync() behavior */
+    const rows: Array<{ rel: string; title: string; body: string }> = [];
+    for (const dir of vaultDirs) {
+      const absDir = resolve(vaultRoot, dir);
+      for await (const entry of walkMarkdown(absDir, vaultRoot)) {
+        try {
+          const raw = await readFile(resolve(vaultRoot, entry.rel), 'utf-8');
+          const { data, body } = parseNote(raw);
+          const title = typeof data.title === 'string' && data.title.length > 0 ? data.title : entry.rel;
+          rows.push({ rel: entry.rel, title, body });
+        } catch {
+          /* unreadable file — skip, matches fts-index.ts's existing sync() behavior */
+        }
       }
     }
-  }
-  insertMany(rows);
+    insertMany(rows);
 
-  const oldCountRow = db.prepare(`SELECT COUNT(*) AS n FROM notes_fts`).get() as { n: number };
-  const newCountRow = db.prepare(`SELECT COUNT(*) AS n FROM notes_fts_v2`).get() as { n: number };
+    const oldCountRow = db.prepare(`SELECT COUNT(*) AS n FROM notes_fts`).get() as { n: number };
+    const newCountRow = db.prepare(`SELECT COUNT(*) AS n FROM notes_fts_v2`).get() as { n: number };
 
-  let sampleQueriesOk = true;
-  for (const q of SAMPLE_VERIFICATION_QUERIES) {
-    const hitRows = db.prepare(`SELECT doc_id FROM notes_fts_v2 WHERE notes_fts_v2 MATCH ?`).all(`"${q}"`) as unknown[];
-    if (hitRows.length === 0) {
-      log.warn('Sample verification query returned zero results against new table', { query: q });
-      sampleQueriesOk = false;
+    let sampleQueriesOk = true;
+    for (const q of SAMPLE_VERIFICATION_QUERIES) {
+      const hitRows = db.prepare(`SELECT doc_id FROM notes_fts_v2 WHERE notes_fts_v2 MATCH ?`).all(`"${q}"`) as unknown[];
+      if (hitRows.length === 0) {
+        log.warn('Sample verification query returned zero results against new table', { query: q });
+        sampleQueriesOk = false;
+      }
     }
+
+    const result = { oldCount: oldCountRow.n, newCount: newCountRow.n, sampleQueriesOk };
+    log.info('FTS rebuild (build phase) complete', result);
+    return result;
+  } catch (error) {
+    try {
+      dropStagingFtsTable(db);
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], 'FTS rebuild and staging cleanup failed');
+    }
+    throw error;
   }
-
-  log.info('FTS rebuild (build phase) complete', {
-    oldCount: oldCountRow.n,
-    newCount: newCountRow.n,
-    sampleQueriesOk,
-  });
-
-  return { oldCount: oldCountRow.n, newCount: newCountRow.n, sampleQueriesOk };
 }
 
 /** Atomically swaps the freshly-built `notes_fts_v2` into the live

@@ -1,16 +1,57 @@
 import { readFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { nanoid } from 'nanoid';
 import { JobSchema, type Job, type JobStatus, type JobType, type JobCreateInput } from './types.js';
-import { atomicWrite, ensureDir, fileExists } from '../shared/fs-utils.js';
+import { atomicWrite, ensureDir } from '../shared/fs-utils.js';
 import { nowISO } from '../shared/date-utils.js';
 import { createLogger } from '../shared/logger.js';
-import { dirname } from 'node:path';
+import { LockError } from '../shared/errors.js';
+import { acquireFileLock } from './lock.js';
 
 const log = createLogger('queue');
 
 const DEFAULT_TRANSIENT_BACKOFF_CEILING_MS = 1_800_000; // 30 min — matches config default (see config/schema.ts)
 const DEFAULT_MAX_TRANSIENT_RETRIES = 20; // Fix F — matches config default (see config/schema.ts)
 const DEFAULT_MAX_ACTIVE_JOBS = 1000; // Fix H — matches config default (see config/schema.ts)
+const FLUSH_LOCK_RETRY_MS = 20;
+const FLUSH_LOCK_RETRIES = 25;
+
+async function readPersistedJobs(filePath: string): Promise<Job[]> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, 'utf-8');
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
+    throw error;
+  }
+
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) throw new Error(`Invalid job queue at ${filePath}: expected an array`);
+  const jobs: Job[] = [];
+  const entries: unknown[] = parsed;
+  for (const entry of entries) {
+    // Older writers included fractional jitter in this integer timestamp.
+    if (entry && typeof entry === 'object' && 'retryAfter' in entry && typeof entry.retryAfter === 'number') {
+      entry.retryAfter = Math.ceil(entry.retryAfter);
+    }
+    const result = JobSchema.safeParse(entry);
+    if (result.success) jobs.push(result.data);
+  }
+  return jobs;
+}
+
+async function acquireFlushLock(filePath: string): Promise<() => Promise<void>> {
+  const lockPath = `${filePath}.lock`;
+  for (let retries = 0; ; retries++) {
+    try {
+      return await acquireFileLock(lockPath, filePath);
+    } catch (error) {
+      if (!(error instanceof LockError) || retries === FLUSH_LOCK_RETRIES) throw error;
+      await delay(FLUSH_LOCK_RETRY_MS);
+    }
+  }
+}
 
 export interface JobQueueOptions {
   /** Fix H: ceiling on total active (pending+running) jobs. `enqueue()` refuses
@@ -41,6 +82,23 @@ export interface JobQueue {
 export function createJobQueue(filePath: string, options?: JobQueueOptions): JobQueue {
   const maxActiveJobs = options?.maxActiveJobs ?? DEFAULT_MAX_ACTIVE_JOBS;
   let jobs: Job[] = [];
+  let touchedIds = new Set<string>();
+  let persistenceTail = Promise.resolve();
+
+  function serializePersistence(operation: () => Promise<void>): Promise<void> {
+    const pending = persistenceTail.then(operation);
+    persistenceTail = pending.catch(() => undefined);
+    return pending;
+  }
+
+  function mergeWithDisk(persisted: Job[]): Job[] {
+    if (touchedIds.size === 0) return persisted;
+    const merged = persisted.filter((job) => !touchedIds.has(job.id));
+    for (const job of jobs) {
+      if (touchedIds.has(job.id)) merged.push(job);
+    }
+    return merged;
+  }
 
   function findIndex(jobId: string): number {
     return jobs.findIndex((j) => j.id === jobId);
@@ -93,6 +151,7 @@ export function createJobQueue(filePath: string, options?: JobQueueOptions): Job
       });
 
       jobs.push(job);
+      touchedIds.add(job.id);
       log.debug('Enqueued job', { id: job.id, type: job.type });
       return job;
     },
@@ -102,6 +161,7 @@ export function createJobQueue(filePath: string, options?: JobQueueOptions): Job
       if (!job) return null;
       job.status = 'running';
       job.startedAt = nowISO();
+      touchedIds.add(job.id);
       return job;
     },
 
@@ -114,6 +174,7 @@ export function createJobQueue(filePath: string, options?: JobQueueOptions): Job
       if (idx === -1) return;
       jobs[idx].status = 'completed';
       jobs[idx].completedAt = nowISO();
+      touchedIds.add(jobId);
     },
 
     async fail(jobId, error, opts) {
@@ -121,6 +182,7 @@ export function createJobQueue(filePath: string, options?: JobQueueOptions): Job
       if (idx === -1) return;
       const job = jobs[idx];
       job.error = error;
+      touchedIds.add(jobId);
 
       if (opts?.transient) {
         job.transientRetryCount += 1;
@@ -145,7 +207,7 @@ export function createJobQueue(filePath: string, options?: JobQueueOptions): Job
         const ceiling = opts.backoffCeilingMs ?? DEFAULT_TRANSIENT_BACKOFF_CEILING_MS;
         const baseDelay = Math.min(1000 * Math.pow(2, job.transientRetryCount - 1), ceiling);
         const jitter = Math.random() * baseDelay * 0.25;
-        job.retryAfter = Date.now() + baseDelay + jitter;
+        job.retryAfter = Date.now() + Math.ceil(baseDelay + jitter);
         log.warn('Job failed transiently, retrying', {
           id: jobId, transientRetry: job.transientRetryCount, retryAfter: job.retryAfter,
         });
@@ -159,7 +221,7 @@ export function createJobQueue(filePath: string, options?: JobQueueOptions): Job
         // Exponential backoff with jitter: 1s, 2s, 4s, ... + random 0-25%
         const baseDelay = 1000 * Math.pow(2, job.retryCount - 1);
         const jitter = Math.random() * baseDelay * 0.25;
-        job.retryAfter = Date.now() + baseDelay + jitter;
+        job.retryAfter = Date.now() + Math.ceil(baseDelay + jitter);
         log.warn('Job failed, retrying', { id: jobId, retry: job.retryCount, retryAfter: job.retryAfter });
       } else {
         job.status = 'failed';
@@ -172,6 +234,7 @@ export function createJobQueue(filePath: string, options?: JobQueueOptions): Job
       const idx = findIndex(jobId);
       if (idx === -1) return;
       jobs[idx].transientAlertSentAt = nowISO();
+      touchedIds.add(jobId);
     },
 
     async cancel(jobId) {
@@ -179,6 +242,7 @@ export function createJobQueue(filePath: string, options?: JobQueueOptions): Job
       if (idx === -1) return;
       jobs[idx].status = 'cancelled';
       jobs[idx].completedAt = nowISO();
+      touchedIds.add(jobId);
     },
 
     async list(filter) {
@@ -193,40 +257,40 @@ export function createJobQueue(filePath: string, options?: JobQueueOptions): Job
       return jobs.filter((j) => j.status === 'pending' || j.status === 'running').length;
     },
 
-    async flush() {
-      await ensureDir(dirname(filePath));
-      // Keep only active + recent completed (last 100)
-      const active = jobs.filter((j) => j.status === 'pending' || j.status === 'running');
-      const done = jobs
-        .filter((j) => j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled')
-        .slice(-100);
-      const toSave = [...active, ...done];
-      await atomicWrite(filePath, JSON.stringify(toSave, null, 2));
+    flush() {
+      return serializePersistence(async () => {
+        if (touchedIds.size === 0) return;
+        await ensureDir(dirname(filePath));
+        const release = await acquireFlushLock(filePath);
+        try {
+          jobs = mergeWithDisk(await readPersistedJobs(filePath));
+          const active: Job[] = [];
+          const done: Job[] = [];
+          for (const job of jobs) {
+            if (job.status === 'pending' || job.status === 'running') active.push(job);
+            else done.push(job);
+          }
+          const content = JSON.stringify(active.concat(done.slice(-100)), null, 2);
+          // Mutations during the asynchronous write belong to the next flush.
+          const savingIds = touchedIds;
+          touchedIds = new Set();
+          try {
+            await atomicWrite(filePath, content);
+          } catch (error) {
+            for (const id of savingIds) touchedIds.add(id);
+            throw error;
+          }
+        } finally {
+          await release();
+        }
+      });
     },
 
-    async load() {
-      if (!(await fileExists(filePath))) {
-        jobs = [];
-        return;
-      }
-      try {
-        const raw = await readFile(filePath, 'utf-8');
-        const parsed = JSON.parse(raw);
-        if (!Array.isArray(parsed)) {
-          jobs = [];
-          return;
-        }
-        jobs = parsed
-          .map((entry: unknown) => {
-            const result = JobSchema.safeParse(entry);
-            return result.success ? result.data : null;
-          })
-          .filter((j): j is Job => j !== null);
+    load() {
+      return serializePersistence(async () => {
+        jobs = mergeWithDisk(await readPersistedJobs(filePath));
         log.info('Loaded job queue', { count: jobs.length });
-      } catch {
-        log.warn('Failed to load job queue, starting fresh');
-        jobs = [];
-      }
+      });
     },
   };
 }

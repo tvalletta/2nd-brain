@@ -132,6 +132,7 @@ describe("parseMcpHttpBody & CarpathyStore", () => {
         payload = [
           { path: "Curated/wiki/decisions/d1.md", title: "Active Decision", decision_status: "accepted", date: "2026-11-24" },
           { path: "Curated/wiki/decisions/d0.md", title: "Old Decision", decision_status: "superseded", date: "2026-11-01" },
+          { path: "Curated/wiki/decisions/d-1.md", title: "Archived Decision", decision_status: "accepted", status: "archived", date: "2026-11-02" },
         ];
       } else if (tool === "get_hot_cache") {
         payload = "Recent sessions summary";
@@ -167,6 +168,12 @@ describe("parseMcpHttpBody & CarpathyStore", () => {
 
       const updateCall = calls.find((c) => c.tool === "update_note");
       expect(updateCall?.args?.path).toBe("Curated/wiki/decisions/old.md");
+      expect(updateCall?.args?.frontmatter_updates).toEqual({
+        status: "archived",
+        archived_at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+        archived_reason: "superseded",
+        superseded_by: ["Curated/wiki/decisions/use-carpathy.md"],
+      });
 
       const brief = await store.getProjectBrief("omp-memory");
       expect(brief.decisions.map((d) => d.title)).toEqual(["Use Carpathy first", "Active Decision"]);
@@ -182,6 +189,61 @@ describe("parseMcpHttpBody & CarpathyStore", () => {
     } finally {
       fs.rmSync(tmpIndex, { force: true });
     }
+  });
+
+  test.each(["update failed", "replacement path missing"])("supersede leaves the old record active when %s", async (failure) => {
+    const oldPath = "Curated/wiki/decisions/old.md";
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-memory-supersede-"));
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const { id, method, params } = JSON.parse(String(init?.body));
+      if (method === "initialize") {
+        return Response.json({ jsonrpc: "2.0", id, result: {} });
+      }
+      if (method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (params.name === "update_note") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { isError: true, content: [{ type: "text", text: "Vault write failed" }] },
+        });
+      }
+      let result: unknown = [];
+      if (params.name === "log_insight") {
+        result = params.arguments.title === "Old decision"
+          ? { path: oldPath }
+          : failure === "replacement path missing" ? {} : { path: "Curated/wiki/decisions/new.md" };
+      }
+      return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(result) }] } });
+    };
+    try {
+      const store = new CarpathyStore({
+        client: new McpHttpClient({ url: "http://mock/mcp", fetchImpl: mockFetch }),
+        indexPath: path.join(dir, "index.json"),
+      });
+      await store.record({ kind: "decision", title: "Old decision", content: "Keep the existing approach." });
+      const replacement: MemoryRecordInput = { kind: "decision", title: "New decision", content: "Switch approaches." };
+
+      await expect(store.supersede(oldPath, replacement)).rejects.toThrow(
+        failure === "update failed" ? "Vault write failed" : "replacement note's vault-relative .md path",
+      );
+
+      const hits = await store.query({ query: "Old decision" });
+      expect(hits.find((hit) => hit.path === oldPath)?.status).toBe("accepted");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.each(["Old decision", "../old.md", "/vault/old.md"])("supersede rejects %s before recording a replacement", async (oldPath) => {
+    const mockFetch: typeof fetch = async () => { throw new Error("Unexpected MCP request"); };
+    const store = new CarpathyStore({
+      client: new McpHttpClient({ url: "http://mock/mcp", fetchImpl: mockFetch }),
+    });
+    await expect(store.supersede(oldPath, {
+      kind: "decision", title: "New decision", content: "Switch approaches.",
+    })).rejects.toThrow("vault-relative .md path");
   });
 });
 

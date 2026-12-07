@@ -166,14 +166,11 @@ export function createJobRunner(options: JobRunnerOptions): JobRunner {
       await queue.fail(job.id, message, {
         transient,
         backoffCeilingMs: options.config.jobs.transientRetry.backoffCeilingMs,
+        maxTransientRetries: options.config.jobs.transientRetry.maxTransientRetries,
       });
-      if (transient) {
-        // queue.fail() above mutates the job in place — the in-memory
-        // JobQueue's dequeue()/fail() operate on live references into its
-        // internal array, so the local `job` already reflects the updated
-        // transientRetryCount/status. No re-fetch needed; revisit if a
-        // future JobQueue implementation stops returning live references.
-        await checkStuckJobAlert(job, options.config, queue);
+      if (transient && options.config.notifications.slack.enabled) {
+        const updatedJob = (await queue.list({ status: 'pending' })).find(({ id }) => id === job.id);
+        if (updatedJob) await checkStuckJobAlert(updatedJob, options.config, queue);
       }
     } finally {
       if (release) await release();
@@ -193,9 +190,11 @@ export function createJobRunner(options: JobRunnerOptions): JobRunner {
       const release = await acquireQueueRunnerLock();
       if (!release) {
         log.warn('queue-runner lock held — another drain in progress, skipping');
+        await queue.flush();
         return 0;
       }
       try {
+        await queue.load();
         let processed = 0;
         while (!stopped) {
           const hadWork = await this.runOne();

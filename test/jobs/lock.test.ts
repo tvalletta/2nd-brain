@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createFileLock } from '../../src/jobs/lock.js';
+import { LockError } from '../../src/shared/errors.js';
 
 describe('FileLock', () => {
   let tempDir: string;
@@ -36,6 +37,32 @@ describe('FileLock', () => {
 
     await release1();
     await release2();
+  });
+
+  it.each([false, true])('allows only one simultaneous holder (stale lock: %s)', async (stale) => {
+    if (stale) {
+      await writeFile(join(tempDir, 'same_key.lock'), JSON.stringify({ pid: 2_147_483_647 }));
+    }
+    const contenders = [createFileLock(tempDir), createFileLock(tempDir)];
+    const results = await Promise.allSettled(contenders.map((lock) => lock.acquire('same-key')));
+    const holders = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
+    await Promise.all(holders.map((release) => release()));
+
+    expect(holders).toHaveLength(1);
+    expect(results.find((result) => result.status === 'rejected')).toMatchObject({ reason: expect.any(LockError) });
+  });
+
+  it('does not release a replacement lock', async () => {
+    const first = createFileLock(tempDir);
+    const second = createFileLock(tempDir);
+    const releaseFirst = await first.acquire('same-key');
+    await unlink(join(tempDir, 'same_key.lock'));
+    const releaseSecond = await second.acquire('same-key');
+
+    await releaseFirst();
+
+    await expect(first.acquire('same-key')).rejects.toBeInstanceOf(LockError);
+    await releaseSecond();
   });
 
   it('second acquire on same path waits for first', async () => {

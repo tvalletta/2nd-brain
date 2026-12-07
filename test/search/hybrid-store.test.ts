@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import Database from 'better-sqlite3';
@@ -86,6 +86,35 @@ describe('hybrid store', () => {
     } finally {
       downStore.close();
     }
+  });
+
+  it('finds FTS-only project and note-type matches below the unfiltered pool when Ollama is unavailable', async () => {
+    const downStore = createHybridStore({
+      config: KarpathyConfigSchema.parse({ vaultPath: dir, embeddings: { provider: 'ollama' } }),
+      db,
+      fts: store.fts,
+      embeddings: store.embeddings,
+      isProviderAvailable: async () => false,
+    });
+    await writeFile(join(dir, 'match.md'), '---\ntitle: Roadmap\nproject_slug: alpha\ntype: project_spec\n---\nbanana');
+    await downStore.syncFTS(['.']);
+    for (let i = 0; i < 51; i++) {
+      downStore.fts.upsert(`other-${i}.md`, 'Banana', '---\nproject_slug: beta\ntype: project_spec\n---\nbanana');
+    }
+    await downStore.upsertDoc('other-type.md', 'Banana', '', [], { project_slug: 'alpha', note_type: 'concept' });
+
+    const result = await downStore.search('banana', {
+      scope: 'project', projectSlug: 'alpha', noteType: 'project_spec', topK: 1,
+    });
+    expect(result.searchMode).toBe('keyword-only');
+    expect(result.hits.map(({ docId, metadata }) => ({ docId, metadata }))).toEqual([
+      { docId: 'match.md', metadata: { project_slug: 'alpha', type: 'project_spec' } },
+    ]);
+    const concepts = await downStore.search('banana', { scope: 'project', projectSlug: 'alpha', noteType: 'concept' });
+    expect(concepts.hits.map((hit) => hit.docId)).toEqual(['other-type.md']);
+
+    await downStore.upsertDoc('other-type.md', 'Banana', '---\nproject_slug: beta\ntype: concept\n---\n', []);
+    expect((await downStore.search('banana', { scope: 'project', projectSlug: 'alpha', noteType: 'concept' })).hits).toEqual([]);
   });
 
   it('zero results returns empty hits without throwing', async () => {
@@ -369,6 +398,28 @@ describe('hybrid store', () => {
         const result = await fbStore.search('a completely different unrelated topic zzz');
         expect(searchSpy).toHaveBeenCalled();
         expect(result.searchMode).toBe('keyword-with-semantic-fallback');
+      } finally {
+        await cleanup();
+      }
+    });
+
+    it('uses semantic fallback when only out-of-scope notes match the keywords', async () => {
+      const { store: fbStore, cleanup } = await buildStoreWithFlag(true);
+      try {
+        for (const id of ['a.md', 'b.md', 'c.md']) {
+          await fbStore.upsertDoc(id, 'Banana', '---\nproject_slug: beta\n---\nbanana', []);
+        }
+        await fbStore.upsertDoc('semantic.md', 'Sourdough', 'sourdough starter', [{
+          doc_id: 'semantic.md',
+          chunk_index: 0,
+          chunk_hash: 'sem',
+          text: 'sourdough starter',
+          metadata: { project_slug: 'alpha' },
+        }]);
+
+        const result = await fbStore.search('banana', { scope: 'project', projectSlug: 'alpha' });
+        expect(result.searchMode).toBe('keyword-with-semantic-fallback');
+        expect(result.hits.map((hit) => hit.docId)).toEqual(['semantic.md']);
       } finally {
         await cleanup();
       }

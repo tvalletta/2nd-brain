@@ -23,7 +23,7 @@ import type {
 } from '../embeddings/store.js';
 import { isOllamaAvailable } from '../embeddings/ollama.js';
 import { pickBeta, type ContentType } from '../intelligence/retrieval.js';
-import type { FTSIndex, SyncStats } from './fts-index.js';
+import { toFtsNoteMeta, type FTSIndex, type FTSNoteMeta, type SyncStats } from './fts-index.js';
 import { rrf } from './rrf.js';
 
 export interface HybridHit {
@@ -50,7 +50,7 @@ export interface HybridHit {
 
 export interface HybridSearchOptions {
   topK?: number;
-  /** Pool size per stage before RRF + recency fusion. Default `max(50, topK*5)`. */
+  /** Pool size per stage before fusion; widened as needed for filtered searches. */
   poolK?: number;
   filter?: (hit: HybridHit) => boolean;
   scope?: 'vault' | 'this-week' | 'project';
@@ -75,6 +75,7 @@ export interface HybridStore {
     title: string,
     body: string,
     chunks: UpsertInput[],
+    meta?: FTSNoteMeta,
   ): Promise<void>;
   /** Remove a doc from both indexes. */
   deleteDoc(docId: string): Promise<void>;
@@ -106,7 +107,18 @@ export function createHybridStore(opts: HybridStoreOptions): HybridStore {
 
     async search(query, options = {}) {
       const topK = options.topK ?? 10;
-      const poolK = options.poolK ?? Math.max(50, topK * 5);
+      const { scope, projectSlug, noteType, filter } = options;
+      const hasScopeFilter = scope === 'project' || scope === 'this-week' || !!noteType;
+      const defaultPoolK = options.poolK ?? Math.max(50, topK * 5);
+      const poolK = hasScopeFilter || filter ? Math.max(defaultPoolK, topK * 10, 100) : defaultPoolK;
+      const nowMs = Date.now();
+      const oneWeekAgo = nowMs - 7 * 86400_000;
+
+      function matchesScope(docId: string, project: unknown, type: unknown, mtime: number | undefined): boolean {
+        if (scope === 'project' && (!projectSlug || project !== projectSlug)) return false;
+        if (scope === 'this-week' && (mtime === undefined || !(mtime >= oneWeekAgo))) return false;
+        return !noteType || (typeof type === 'string' ? type : inferTypeFromPath(docId)) === noteType;
+      }
 
       const { hits: ftsHits, matchMode: ftsMatchMode } = fts.query(query, poolK);
       // Lightweight semantic-hit shape — we never need the BLOB vector after
@@ -132,11 +144,21 @@ export function createHybridStore(opts: HybridStoreOptions): HybridStore {
       // Task 3 post-plan note), rather than guessing a cutoff. When the
       // flag is off, behavior is byte-for-byte the pre-existing always-on
       // path.
-      const keywordLooksLowConfidence = ftsHits.length === 0 || ftsHits.length < 3;
-      const shouldConsultSemantic =
-        !config.search.semanticFallbackEnabled || keywordLooksLowConfidence;
-      const isFallbackAttempt =
-        config.search.semanticFallbackEnabled && keywordLooksLowConfidence;
+      const useFallback = config.search.semanticFallbackEnabled;
+      const ftsMetaForFilters = useFallback && hasScopeFilter && !filter && ftsHits.length >= 3
+        ? fts.getMetaByDocIds(ftsHits.map(({ docId }) => docId))
+        : undefined;
+      let keywordLooksLowConfidence = !!filter || ftsHits.length < 3;
+      if (ftsMetaForFilters) {
+        let matches = 0;
+        for (const { docId } of ftsHits) {
+          const meta = ftsMetaForFilters.get(docId);
+          if (matchesScope(docId, meta?.project_slug, meta?.note_type, meta?.mtime) && ++matches >= 3) break;
+        }
+        keywordLooksLowConfidence = matches < 3;
+      }
+      const shouldConsultSemantic = !useFallback || keywordLooksLowConfidence;
+      const isFallbackAttempt = useFallback && keywordLooksLowConfidence;
 
       // Embedding pool — gated on provider availability (and, when the
       // fallback flag is on, on keyword confidence too).
@@ -211,15 +233,9 @@ export function createHybridStore(opts: HybridStoreOptions): HybridStore {
         }
       }
 
-      // Batched mtime lookup for keyword-only hits — one SQLite roundtrip
-      // instead of one per fused result.
-      const docsNeedingMtime = fused
-        .filter((f) => !semanticBestByDoc.has(f.docId))
-        .map((f) => f.docId);
-      const mtimeByDoc = fts.getMtimesISO(docsNeedingMtime);
-
-      const nowMs = Date.now();
-      const oneWeekAgo = nowMs - 7 * 86400_000;
+      const ftsMetaByDoc = ftsMetaForFilters ?? fts.getMetaByDocIds(
+        ftsHits.filter(({ docId }) => !semanticBestByDoc.has(docId)).map(({ docId }) => docId),
+      );
 
       const hits: HybridHit[] = [];
       for (const { docId, score } of fused) {
@@ -231,15 +247,15 @@ export function createHybridStore(opts: HybridStoreOptions): HybridStore {
 
         const chunkIndex = sem?.chunk_index ?? 0;
         const text = sem?.text ?? '';
+        const ftsMeta = sem ? undefined : ftsMetaByDoc.get(docId);
         const metadata: Record<string, unknown> = sem?.metadata ?? {};
-        // Recency falls back to fts_meta.file_mtime when there is no
-        // embedding row — otherwise keyword-only hits would all score
-        // recency=0 and lose the freshness boost the spec calls for.
-        const updatedAt =
-          sem?.updated_at ||
+        if (ftsMeta?.project_slug !== undefined) metadata.project_slug = ftsMeta.project_slug;
+        if (ftsMeta?.note_type !== undefined) metadata.type = ftsMeta.note_type;
+        const updatedAt = sem?.updated_at ||
           (typeof metadata.updated_at === 'string' ? metadata.updated_at : '') ||
-          mtimeByDoc.get(docId) ||
-          '';
+          (ftsMeta ? new Date(ftsMeta.mtime).toISOString() : '');
+        const mtime = ftsMeta?.mtime ?? (scope === 'this-week' ? Date.parse(updatedAt) : undefined);
+        if (!matchesScope(docId, metadata.project_slug, metadata.type, mtime)) continue;
 
         const ct = inferContentType(metadata);
         const beta = pickBeta(config, ct, options.betaOverride);
@@ -263,20 +279,7 @@ export function createHybridStore(opts: HybridStoreOptions): HybridStore {
           excerpt: ftsHit?.snippet || (text ? text.slice(0, 320) : ''),
         };
 
-        // Filters --------------------------------------------------------
-        if (options.scope === 'this-week') {
-          const t = updatedAt ? new Date(updatedAt).getTime() : 0;
-          if (!t || t < oneWeekAgo) continue;
-        }
-        if (options.scope === 'project') {
-          if (!options.projectSlug) continue;
-          if (metadata.project_slug !== options.projectSlug) continue;
-        }
-        if (options.noteType) {
-          const effectiveType = (metadata.type as string | undefined) ?? inferTypeFromPath(docId);
-          if (effectiveType !== options.noteType) continue;
-        }
-        if (options.filter && !options.filter(hit)) continue;
+        if (filter && !filter(hit)) continue;
 
         hits.push(hit);
       }
@@ -290,8 +293,9 @@ export function createHybridStore(opts: HybridStoreOptions): HybridStore {
       return result;
     },
 
-    async upsertDoc(docId, title, body, chunks) {
-      fts.upsert(docId, title, body);
+    async upsertDoc(docId, title, body, chunks, meta) {
+      const chunkMeta = chunks[0]?.metadata;
+      fts.upsert(docId, title, body, undefined, meta ?? (chunkMeta ? toFtsNoteMeta(chunkMeta) : undefined));
       if (chunks.length === 0) {
         embeddings.deleteDoc(docId);
       } else {
