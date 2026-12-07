@@ -21,6 +21,14 @@ interface JsonRpcResponse {
   error?: { code?: number; message?: string; data?: unknown };
 }
 
+class RetryableSessionError extends Error {
+  readonly attemptedSessionId: string | null;
+  constructor(status: number, attemptedSessionId: string | null) {
+    super(`MCP session rejected (HTTP ${status})`);
+    this.attemptedSessionId = attemptedSessionId;
+  }
+}
+
 export function parseMcpHttpBody(contentType: string | null, rawBody: string): JsonRpcResponse {
   const trimmed = rawBody.trim();
   if (!trimmed) return {};
@@ -63,15 +71,21 @@ export class McpHttpClient {
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
-  private async post(body: unknown, includeSession: boolean, timeoutMs = this.timeoutMs): Promise<Response> {
+  private async post(
+    body: unknown,
+    includeSession: boolean,
+    timeoutMs = this.timeoutMs,
+    sessionIdOverride?: string | null,
+  ): Promise<Response> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
     };
-    if (includeSession && this.sessionId) {
-      headers["mcp-session-id"] = this.sessionId;
+    const sid = sessionIdOverride !== undefined ? sessionIdOverride : this.sessionId;
+    if (includeSession && sid) {
+      headers["mcp-session-id"] = sid;
     }
     try {
       return await this.fetchImpl(this.url, {
@@ -124,14 +138,17 @@ export class McpHttpClient {
     return this.initPromise;
   }
 
-  resetSession(): void {
-    this.sessionId = null;
+  resetSession(expectedSessionId?: string | null): void {
+    if (expectedSessionId === undefined || this.sessionId === expectedSessionId) {
+      this.sessionId = null;
+    }
   }
 
   async callTool<T = unknown>(name: string, args: Record<string, unknown> = {}, timeoutMs = this.timeoutMs): Promise<T> {
     await this.ensureInitialized();
     const attempt = async (): Promise<T> => {
       const id = this.nextId++;
+      const attemptedSessionId = this.sessionId;
       const res = await this.post(
         {
           jsonrpc: "2.0",
@@ -141,10 +158,11 @@ export class McpHttpClient {
         },
         true,
         timeoutMs,
+        attemptedSessionId,
       );
       if (res.status === 404 || res.status === 400) {
         // Stale MCP session after server restart: caller retries once.
-        throw Object.assign(new Error(`MCP session rejected (HTTP ${res.status})`), { retryableSession: true });
+        throw new RetryableSessionError(res.status, attemptedSessionId);
       }
       if (!res.ok) {
         throw new Error(`MCP tool ${name} failed with HTTP ${res.status}`);
@@ -172,8 +190,8 @@ export class McpHttpClient {
     try {
       return await attempt();
     } catch (err: unknown) {
-      if (err && typeof err === "object" && "retryableSession" in err) {
-        this.resetSession();
+      if (err instanceof RetryableSessionError) {
+        this.resetSession(err.attemptedSessionId);
         await this.ensureInitialized();
         return await attempt();
       }

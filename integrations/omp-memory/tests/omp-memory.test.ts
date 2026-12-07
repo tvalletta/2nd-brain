@@ -459,3 +459,80 @@ describe("SecondBrainStore (native ~/dev/second-brain v2 corpus)", () => {
     }
   });
 });
+
+describe("McpHttpClient concurrent session recovery", () => {
+  test("parallel tool calls share one re-initialize and do not stomp the fresh session ID", async () => {
+    let activeSession = "sid-1";
+    let initCount = 0;
+    let sawMissingSessionOnToolCall = false;
+    const reinitDone = Promise.withResolvers<void>();
+
+    const fakeFetch: typeof fetch = (async (_input, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        id?: number;
+        method?: string;
+        params?: { name?: string; arguments?: { label?: string } };
+      };
+
+      if (body.method === "initialize") {
+        initCount += 1;
+        activeSession = `sid-${initCount}`;
+        if (initCount === 2) reinitDone.resolve();
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26" } }),
+          { status: 200, headers: { "content-type": "application/json", "mcp-session-id": activeSession } },
+        );
+      }
+      if (body.method === "notifications/initialized") {
+        return new Response("", { status: 202 });
+      }
+      if (body.method === "tools/call") {
+        const sid = headers["mcp-session-id"];
+        if (!sid) {
+          sawMissingSessionOnToolCall = true;
+          return new Response(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "No session" } }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (sid !== activeSession) {
+          // Hold Call B's 404 until Call A has already finished re-initializing.
+          if (body.params?.arguments?.label === "B") {
+            await reinitDone.promise;
+          }
+          return new Response(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "Session not found" } }), {
+            status: 404,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: JSON.stringify({ ok: body.params?.arguments?.label }) }] },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+
+    const client = new McpHttpClient({ url: "http://127.0.0.1:7105/mcp", fetchImpl: fakeFetch });
+    await client.ensureInitialized();
+    expect(initCount).toBe(1);
+
+    // Simulate daemon restart invalidating sid-1
+    activeSession = "restarted";
+
+    const [resA, resB] = await Promise.all([
+      client.callTool<{ ok: string }>("log_insight", { label: "A" }),
+      client.callTool<{ ok: string }>("log_insight", { label: "B" }),
+    ]);
+
+    expect(resA).toEqual({ ok: "A" });
+    expect(resB).toEqual({ ok: "B" });
+    expect(sawMissingSessionOnToolCall).toBe(false);
+    expect(initCount).toBe(2);
+  });
+});
